@@ -1840,7 +1840,30 @@ impl<T: InvokeUiSession> Interface for Session<T> {
                 return;
             }
             if !self.is_view_camera() {
-                self.try_change_init_resolution(pi.current_display);
+                if cfg!(all(target_os = "macos", feature = "flutter"))
+                    && pi.platform == "Mac OS"
+                    && self.get_use_all_my_displays_for_the_remote_session() != "Y"
+                    && self.get_displays_as_individual_windows() != "Y"
+                {
+                    // Only a single display can unambiguously inherit an index-based preference.
+                    let mut lc = self.lc.write().unwrap();
+                    let key = "mac-display-preference-v1";
+                    if pi.displays.len() == 1 && lc.get_ui_flutter(key).is_empty() {
+                        if let (Ok(id), Some(r)) = (
+                            pi.displays[0].name.parse::<u32>(),
+                            lc.custom_resolutions.get("0"),
+                        ) {
+                            if id != 0 && pi.resolutions.resolutions.iter().any(|mode| {
+                                mode.width == r.w && mode.height == r.h
+                            }) {
+                                let value = serde_json::json!({"id": id, "w": r.w, "h": r.h});
+                                lc.save_ui_flutter(key.to_owned(), value.to_string());
+                            }
+                        }
+                    }
+                } else {
+                    self.try_change_init_resolution(pi.current_display);
+                }
                 let p = self.lc.read().unwrap().should_auto_login();
                 if !p.is_empty() {
                     crate::client::auto_login(p, &pi, self.clone());

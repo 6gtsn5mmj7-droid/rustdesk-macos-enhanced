@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import '../widgets/privacy_mode_notice.dart';
+
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -110,6 +112,7 @@ class _RemotePageState extends State<RemotePage>
   bool _macOSExplicitFocusRequestPending = false;
   StreamSubscription<DesktopTabState>? _tabStateSubscription;
   final _cursorOverImage = false.obs;
+  double? _pointerY;
   late RxBool _showRemoteCursor;
   late RxBool _zoomCursor;
   late RxBool _remoteCursorMoved;
@@ -732,7 +735,7 @@ class _RemotePageState extends State<RemotePage>
         );
 
     bodyWidget() {
-      return Stack(
+      final body = Stack(
         children: [
           Container(
               color: kColorCanvas,
@@ -782,6 +785,14 @@ class _RemotePageState extends State<RemotePage>
                             ));
                       }
                     }(),
+              if (isMacOS)
+                Obx(() {
+                  final notice = _ffi.ffiModel.privacyNotice.value;
+                  if (notice == 0) return const SizedBox.shrink();
+                  return PrivacyModeNotice(key: ValueKey(notice), pointerY: _pointerY,
+                    message: translate('Enter privacy mode'), closeLabel: translate('Close'),
+                    onDismissed: () => _ffi.ffiModel.privacyNotice.value = 0);
+                }),
               // Use Overlay to enable rebuild every time on menu button click.
               // Hide toolbar when relative mouse mode is active to prevent
               // cursor from escaping to toolbar area.
@@ -796,6 +807,14 @@ class _RemotePageState extends State<RemotePage>
             ],
           ),
         ],
+      );
+      if (!isMacOS) return body;
+      return MouseRegion(
+        opaque: false,
+        onEnter: (event) => _pointerY = event.localPosition.dy,
+        onHover: (event) => _pointerY = event.localPosition.dy,
+        onExit: (_) => _pointerY = null,
+        child: body,
       );
     }
 

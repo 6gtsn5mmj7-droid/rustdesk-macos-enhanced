@@ -2392,6 +2392,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     if (pi.currentDisplay == kAllDisplayValue) {
       return;
     }
+    ffiModel.rememberMacDisplay(pi.currentDisplay, width: w, height: h);
     await bind.sessionChangeResolution(
       sessionId: ffi.sessionId,
       display: pi.currentDisplay,

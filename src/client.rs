@@ -3621,6 +3621,15 @@ impl LoginConfigHandler {
 
     #[inline]
     pub fn get_custom_resolution(&self, display: i32) -> Option<(i32, i32)> {
+        // The macOS Flutter controller matches Quartz IDs and validates the target's modes.
+        #[cfg(all(target_os = "macos", feature = "flutter"))]
+        if self.peer_info.as_ref().map(|pi| pi.platform.as_str()) == Some("Mac OS")
+            && self.use_all_my_displays_for_the_remote_session != "Y"
+            && self.displays_as_individual_windows != "Y"
+            && self.conn_type == ConnType::DEFAULT_CONN
+        {
+            return None;
+        }
         self.config
             .custom_resolutions
             .get(&display.to_string())

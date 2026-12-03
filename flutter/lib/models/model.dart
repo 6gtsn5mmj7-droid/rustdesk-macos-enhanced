@@ -17,6 +17,7 @@ import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/group_model.dart';
+import 'mac_display_preference.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
@@ -108,6 +109,67 @@ class FfiModel with ChangeNotifier {
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
   int? lastUserDisplay;
+  final privacyNotice = 0.obs;
+  MacDisplayPreference? _pendingMacDisplay;
+
+  bool get _macRemoteDesktop =>
+      isMacOS &&
+      _pi.platform == kPeerPlatformMacOS &&
+      parent.target?.connType == ConnType.defaultConn;
+
+  bool get _rememberMacDisplay =>
+      _macRemoteDesktop &&
+      bind.peerGetSessionsCount(
+              id: parent.target!.id, connType: ConnType.defaultConn.index) ==
+          1 &&
+      bind.sessionGetUseAllMyDisplaysForTheRemoteSession(
+              sessionId: sessionId) !=
+          'Y' &&
+      bind.sessionGetDisplaysAsIndividualWindows(sessionId: sessionId) != 'Y';
+
+  int? _preferredIndex(MacDisplayPreference preference) =>
+      preference.indexIn(_pi.displays.map((d) => d.macDisplayId).toList());
+
+  void rememberMacDisplay(int index, {int? width, int? height}) {
+    if (!_rememberMacDisplay) return;
+    _pendingMacDisplay = null;
+    _cancelPendingMonitorRestore();
+    MacDisplayPreference preference;
+    if (index == kAllDisplayValue) {
+      preference = const MacDisplayPreference(0, 0, 0);
+    } else {
+      final d = _pi.tryGetDisplayIfNotAllDisplay(display: index);
+      final id = d?.macDisplayId;
+      if (d == null || id == null || id == 0) return;
+      preference = MacDisplayPreference(
+          id, width ?? (d.width / d.scale).round(), height ?? (d.height / d.scale).round());
+    }
+    bind.sessionSetFlutterOption(
+        sessionId: sessionId, k: MacDisplayPreference.key, v: preference.encode());
+  }
+
+  void _restoreMacResolution(int index, dynamic modes) {
+    final p = _pendingMacDisplay;
+    if (p == null || index < 0 || index != _pi.currentDisplay ||
+        _preferredIndex(p) != index || !_rememberMacDisplay) {
+      return;
+    }
+    final d = _pi.displays[index];
+    // SwitchDisplay has the list for this particular monitor. Never reuse a previous list.
+    if (modes is! String || modes.isEmpty) return;
+    _pendingMacDisplay = null;
+    if (!keyboard ||
+        bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: kOptionToggleViewOnly) ||
+        (p.width == (d.width / d.scale).round() &&
+            p.height == (d.height / d.scale).round())) {
+      return;
+    }
+    if (p.isAdvertisedBy(modes)) {
+      bind.sessionChangeResolution(sessionId: sessionId, display: index,
+          width: p.width, height: p.height);
+    }
+  }
+
   int? pendingMonitorRestore;
   Timer? _pendingRestoreTimer;
   Rect? _rect;
@@ -249,6 +311,8 @@ class FfiModel with ChangeNotifier {
 
   clear() {
     _pi = PeerInfo();
+    privacyNotice.value = 0;
+    _pendingMacDisplay = null;
     lastUserDisplay = null;
     _cancelPendingMonitorRestore();
     _secure = null;
@@ -843,6 +907,8 @@ class FfiModel with ChangeNotifier {
     newDisplay.originalHeight = int.tryParse(
             evt['original_height'] ?? kInvalidResolutionValue.toString()) ??
         kInvalidResolutionValue;
+    if (display < 0 || display >= _pi.displays.length) return;
+    newDisplay.macDisplayId = _pi.displays[display].macDisplayId;
     newDisplay._scale = _pi.scaleOfDisplay(display);
     _pi.displays[display] = newDisplay;
 
@@ -860,6 +926,7 @@ class FfiModel with ChangeNotifier {
 
     if (!_pi.isSupportMultiUiSession || _pi.currentDisplay == display) {
       handleResolutions(peerId, evt['resolutions']);
+      _restoreMacResolution(display, evt['resolutions']);
     }
     notifyListeners();
   }
@@ -963,6 +1030,9 @@ class FfiModel with ChangeNotifier {
       showRelayHintDialog(sessionId, type, title, text, dialogManager, peerId);
     } else if (text == kMsgboxTextWaitingForImage) {
       showConnectedWaitingForImage(dialogManager, sessionId, type, title, text);
+    } else if (_macRemoteDesktop && type == 'custom-nocancel' &&
+        title == 'Privacy mode' && text == 'Enter privacy mode') {
+      privacyNotice.value++;
     } else if (title == 'Privacy mode') {
       final hasRetry = evt['hasRetry'] == 'true';
       showPrivacyFailedDialog(
@@ -1435,7 +1505,19 @@ class FfiModel with ChangeNotifier {
       // After reconnecting, restore the last selected monitor once the canvas is ready.
       // Switching earlier can offset the view if the monitor sizes differ.
       // New monitor windows keep their selection in currentDisplay.
-      final last = lastUserDisplay ?? _pi.currentDisplay;
+      var last = lastUserDisplay ?? _pi.currentDisplay;
+      _pendingMacDisplay = null;
+      if (!isCache && _rememberMacDisplay) {
+        final pref = MacDisplayPreference.decode(bind.mainGetPeerFlutterOptionSync(
+            id: peerId, k: MacDisplayPreference.key));
+        if (pref == null) {
+          rememberMacDisplay(currentDisplay);
+        } else {
+          final target = _preferredIndex(pref);
+          last = target ?? currentDisplay;
+          if (target != null) _pendingMacDisplay = pref;
+        }
+      }
       pendingMonitorRestore = (!isCache &&
               last != currentDisplay &&
               bind.sessionGetUseAllMyDisplaysForTheRemoteSession(
@@ -1462,6 +1544,7 @@ class FfiModel with ChangeNotifier {
       _pi.features.privacyMode = features['privacy_mode'] == true;
       if (!isCache) {
         handleResolutions(peerId, evt["resolutions"]);
+        _restoreMacResolution(currentDisplay, evt["resolutions"]);
       }
       parent.target?.elevationModel.onPeerInfo(_pi);
     }
@@ -1627,6 +1710,7 @@ class FfiModel with ChangeNotifier {
 
   Display evtToDisplay(Map<String, dynamic> evt) {
     var d = Display();
+    d.macDisplayId = evt['mac_display_id'] as int?;
     d.x = evt['x']?.toDouble() ?? d.x;
     d.y = evt['y']?.toDouble() ?? d.y;
     d.width = evt['width'] ?? d.width;
@@ -4346,7 +4430,12 @@ class FFI {
   }
 
   void _applyPendingMonitorRestore() {
-    final restore = ffiModel.pendingMonitorRestore;
+    var restore = ffiModel.pendingMonitorRestore;
+    final p = ffiModel._pendingMacDisplay;
+    if (restore != null && p != null) {
+      restore = ffiModel._rememberMacDisplay ? ffiModel._preferredIndex(p) : null;
+      if (restore == null || restore == kAllDisplayValue) ffiModel._pendingMacDisplay = null;
+    }
     ffiModel._cancelPendingMonitorRestore();
     if (restore == null || closed) return;
     // The display list may have changed since the restore was queued.
@@ -4452,6 +4541,7 @@ const kInvalidResolutionValue = -1;
 const kVirtualDisplayResolutionValue = 0;
 
 class Display {
+  int? macDisplayId;
   double x = 0;
   double y = 0;
   int width = 0;
