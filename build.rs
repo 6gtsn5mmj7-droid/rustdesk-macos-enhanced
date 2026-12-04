@@ -26,7 +26,9 @@ fn build_mac() {
     #[cfg(feature = "flutter")]
     {
         let shortcuts = "src/platform/macos/control_shortcuts.mm";
-        b.file(shortcuts);
+        let left_modifiers = "src/platform/macos/left_modifiers.mm";
+        b.file(shortcuts).file(left_modifiers);
+        println!("cargo:rerun-if-changed={}", left_modifiers);
         println!("cargo:rerun-if-changed={}", shortcuts);
     }
     b.flag("-std=c++17").file(file).compile("macos");

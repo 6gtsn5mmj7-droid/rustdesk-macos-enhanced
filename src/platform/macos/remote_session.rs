@@ -2,7 +2,7 @@
 use base::message_proto::{ControlKey, KeyEvent, KeyboardMode, Message};
 use hbb_common::SessionID;
 use rdev::{CGEventSourceStateID, VirtualInput};
-use std::cell::Cell;
+use std::{cell::Cell, sync::Mutex};
 
 #[link(name = "Carbon", kind = "framework")]
 extern "C" {
@@ -10,7 +10,9 @@ extern "C" {
         send: Option<extern "C" fn(u16, bool) -> bool>,
         reserve_space: bool,
         rearm: bool,
+        left_sender: Option<extern "C" fn(u16, u32, u8, bool, bool) -> bool>,
     ) -> i32;
+    pub(crate) fn MacInitLeftModifiers();
     fn MacBeginRemoteActivity() -> usize;
     fn MacEndRemoteActivity(token: usize);
 }
@@ -78,6 +80,117 @@ extern "C" fn forward_shortcut(code: u16, start_modifier: bool) -> bool {
     )
 }
 
+// Only the virtual modifiers belonging to the exact canvas may decorate its
+// mouse packets. Reading this from Flutter FFI must not block the main queue.
+static LEFT_MOUSE_MODIFIERS: Mutex<Option<(SessionID, u8)>> = Mutex::new(None);
+
+pub fn left_mouse_modifiers(id: SessionID) -> u8 {
+    LEFT_MOUSE_MODIFIERS
+        .lock()
+        .unwrap()
+        .filter(|(owner, _)| *owner == id)
+        .map_or(0, |(_, mask)| mask)
+}
+
+extern "C" fn forward_left_key(
+    code: u16,
+    character: u32,
+    mask: u8,
+    down: bool,
+    cleanup: bool,
+) -> bool {
+    use crate::flutter;
+    let Some(id) = OWNER.with(Cell::get) else {
+        return false;
+    };
+    let Some(session) = flutter::sessions::get_session_by_session_id(&id) else {
+        return false;
+    };
+    if !cleanup && (id != flutter::get_cur_session_id() || !can_control_mac(&session)) {
+        return false;
+    }
+    let event = left_key_event(code, character, mask, down);
+    let delivered = queue_keys(&session, [event]);
+    if down && !delivered {
+        return false;
+    }
+    let bit = match code {
+        rdev::kVK_Control => 1,
+        rdev::kVK_Option => 2,
+        rdev::kVK_Command => 4,
+        _ => 0,
+    };
+    if bit != 0 {
+        let mut state = LEFT_MOUSE_MODIFIERS.lock().unwrap();
+        let old = state
+            .filter(|(owner, _)| *owner == id)
+            .map_or(0, |(_, m)| m);
+        let next = if down { old | bit } else { old & !bit };
+        *state = if next != 0 { Some((id, next)) } else { None };
+    }
+    delivered || cleanup
+}
+
+fn left_key_event(code: u16, character: u32, mask: u8, down: bool) -> KeyEvent {
+    use rdev::Key;
+    let named = match rdev::macos_key_from_code(code) {
+        Key::ControlLeft => Some(ControlKey::Control),
+        Key::Alt => Some(ControlKey::Alt),
+        Key::MetaLeft => Some(ControlKey::Meta),
+        Key::Space => Some(ControlKey::Space),
+        Key::Tab => Some(ControlKey::Tab),
+        Key::Return => Some(ControlKey::Return),
+        Key::Escape => Some(ControlKey::Escape),
+        Key::Backspace => Some(ControlKey::Backspace),
+        Key::Delete => Some(ControlKey::Delete),
+        Key::UpArrow => Some(ControlKey::UpArrow),
+        Key::DownArrow => Some(ControlKey::DownArrow),
+        Key::LeftArrow => Some(ControlKey::LeftArrow),
+        Key::RightArrow => Some(ControlKey::RightArrow),
+        Key::Home => Some(ControlKey::Home),
+        Key::End => Some(ControlKey::End),
+        Key::PageUp => Some(ControlKey::PageUp),
+        Key::PageDown => Some(ControlKey::PageDown),
+        Key::F1 => Some(ControlKey::F1),
+        Key::F2 => Some(ControlKey::F2),
+        Key::F3 => Some(ControlKey::F3),
+        Key::F4 => Some(ControlKey::F4),
+        Key::F5 => Some(ControlKey::F5),
+        Key::F6 => Some(ControlKey::F6),
+        Key::F7 => Some(ControlKey::F7),
+        Key::F8 => Some(ControlKey::F8),
+        Key::F9 => Some(ControlKey::F9),
+        Key::F10 => Some(ControlKey::F10),
+        Key::F11 => Some(ControlKey::F11),
+        Key::F12 => Some(ControlKey::F12),
+        _ => None,
+    };
+    let mut event = KeyEvent::new();
+    event.down = down;
+    event.mode = KeyboardMode::Legacy.into();
+    if let Some(key) = named {
+        event.set_control_key(key);
+    } else if mask & (1 | 4) != 0 && (0x21..=0x7e).contains(&character) {
+        event.set_chr(character);
+    } else {
+        // Keys without a portable Legacy name retain their physical Mac code.
+        event.mode = KeyboardMode::Map.into();
+        event.set_chr(code.into());
+        return event;
+    }
+    for (bit, key) in [
+        (1, ControlKey::Control),
+        (2, ControlKey::Alt),
+        (4, ControlKey::Meta),
+        (8, ControlKey::Shift),
+    ] {
+        if mask & bit != 0 {
+            event.modifiers.push(key.into());
+        }
+    }
+    event
+}
+
 fn can_control_mac(session: &crate::flutter::FlutterSession) -> bool {
     session.is_default()
         && session.peer_platform() == "Mac OS"
@@ -130,7 +243,14 @@ fn arm_native_capture(rearm: bool) {
     let reserve =
         shortcuts::match_normalized("space", &[shortcuts::Modifier::Ctrl], &shortcuts::current())
             .is_none();
-    let status = unsafe { MacSetRemoteShortcuts(Some(forward_shortcut), reserve, rearm) };
+    let status = unsafe {
+        MacSetRemoteShortcuts(
+            Some(forward_shortcut),
+            reserve,
+            rearm,
+            Some(forward_left_key),
+        )
+    };
     if status < 0 {
         hbb_common::throttled_log!(
             std::time::Duration::from_secs(15),
@@ -188,9 +308,10 @@ fn release_capture(id: SessionID) {
     OWNER.with(|owner| {
         if owner.get() == Some(id) {
             unsafe {
-                MacSetRemoteShortcuts(None, false, false);
+                MacSetRemoteShortcuts(None, false, false, None);
             }
             owner.set(None);
+            *LEFT_MOUSE_MODIFIERS.lock().unwrap() = None;
         }
     });
 }
@@ -275,6 +396,60 @@ mod tests {
                 (modifier, false, false)
             );
             assert!(up.modifiers.is_empty());
+        }
+    }
+
+    #[test]
+    fn left_shortcuts_encode_system_and_arbitrary_printable_keys() {
+        for (code, ch, mask, expected) in [
+            (rdev::kVK_Space, 32, 4, vec![ControlKey::Meta]),
+            (
+                rdev::kVK_Space,
+                32,
+                6,
+                vec![ControlKey::Alt, ControlKey::Meta],
+            ),
+            (
+                rdev::kVK_ANSI_D,
+                100,
+                6,
+                vec![ControlKey::Alt, ControlKey::Meta],
+            ),
+            (
+                rdev::kVK_ANSI_M,
+                109,
+                3,
+                vec![ControlKey::Control, ControlKey::Alt],
+            ),
+            (
+                rdev::kVK_ANSI_N,
+                110,
+                3,
+                vec![ControlKey::Control, ControlKey::Alt],
+            ),
+            (
+                rdev::kVK_ANSI_B,
+                98,
+                3,
+                vec![ControlKey::Control, ControlKey::Alt],
+            ),
+        ] {
+            for down in [true, false] {
+                let e = left_key_event(code, ch, mask, down);
+                if code == rdev::kVK_Space {
+                    assert_eq!(e.control_key(), ControlKey::Space);
+                } else {
+                    assert_eq!(e.chr(), ch);
+                }
+                assert_eq!(e.down, down);
+                assert_eq!(
+                    e.modifiers
+                        .iter()
+                        .map(|m| m.enum_value().unwrap())
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
         }
     }
 

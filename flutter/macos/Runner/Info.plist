@@ -19,7 +19,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>$(FLUTTER_BUILD_NAME)</string>
 	<key>CFBundleGetInfoString</key>
-	<string>RustDesk $(FLUTTER_BUILD_NAME) Enhanced.4</string>
+	<string>RustDesk $(FLUTTER_BUILD_NAME) Enhanced.5</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -36,7 +36,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>$(FLUTTER_BUILD_NUMBER).4</string>
+	<string>$(FLUTTER_BUILD_NUMBER).5</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>NSHumanReadableCopyright</key>

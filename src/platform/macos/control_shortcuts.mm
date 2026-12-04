@@ -3,6 +3,11 @@
 
 // All state and callbacks belong to the main run loop and one remote window.
 using Sender = bool (*)(uint16_t, bool);
+using LeftKeySender = bool (*)(uint16_t,uint32_t,uint8_t,bool,bool);
+extern "C" void MacStartLeftModifiers(LeftKeySender);
+extern "C" void MacStopLeftModifiers();
+extern "C" void MacResetLeftModifiers();
+extern "C" bool MacConsumeLeftKey(CGEventType,CGEventRef);
 struct Shortcut {
     CGKeyCode key, modifier;
     CGEventFlags flag;
@@ -46,6 +51,7 @@ static bool consume(CGEventType type, CGEventRef event) {
     if (!event || !focused()) return false;
     // Local RustDesk server injection carries enigo::ENIGO_INPUT_EXTRA_VALUE.
     if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == 100) return false;
+    if (MacConsumeLeftKey(type,event)) return true;
     const auto flags = CGEventGetFlags(event);
     if (!(flags & inputSource.flag)) finish(inputSource);
     if (!(flags & switchApp.flag)) finish(switchApp);
@@ -69,6 +75,7 @@ static bool consume(CGEventType type, CGEventRef event) {
 
 static CGEventRef onTap(CGEventTapProxy, CGEventType type, CGEventRef event, void *) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        MacResetLeftModifiers();
         finish(inputSource);
         finish(switchApp);
         inputSource.heldKey = switchApp.heldKey = -1;
@@ -95,6 +102,7 @@ static OSStatus onHotKey(EventHandlerCallRef, EventRef e, void *) {
 }
 
 static void stopCapture() {
+    MacStopLeftModifiers();
     if (spaceHotKey) { UnregisterEventHotKey(spaceHotKey); spaceHotKey = nullptr; }
     if (spaceHandler) { RemoveEventHandler(spaceHandler); spaceHandler = nullptr; }
     if (localMonitor) { [NSEvent removeMonitor:localMonitor]; localMonitor = nil; }
@@ -116,7 +124,7 @@ static void stopCapture() {
     sendKey = nullptr;
 }
 
-extern "C" int MacSetRemoteShortcuts(Sender send, bool reserveSpace, bool rearm) {
+extern "C" int MacSetRemoteShortcuts(Sender send, bool reserveSpace, bool rearm, LeftKeySender leftSender) {
     if (!send) { stopCapture(); windowNumber = 0; return 0; }
     NSWindow *window = NSApp.keyWindow;
     if (!NSApp.active) return -1;
@@ -152,6 +160,7 @@ extern "C" int MacSetRemoteShortcuts(Sender send, bool reserveSpace, bool rearm)
             }
         }
     }
+    if (tap || localMonitor) MacStartLeftModifiers(leftSender);
     if (reserveSpace && !spaceHandler) {
         const EventTypeSpec types[] = {{kEventClassKeyboard, kEventHotKeyPressed},
                                        {kEventClassKeyboard, kEventHotKeyReleased}};

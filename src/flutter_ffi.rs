@@ -42,6 +42,8 @@ lazy_static::lazy_static! {
 
 fn initialize(app_dir: &str, custom_client_config: &str) {
     flutter::async_tasks::start_flutter_async_runner();
+    #[cfg(target_os = "macos")]
+    unsafe { crate::platform::macos::remote_session::MacInitLeftModifiers(); }
     // `APP_DIR` is set in `main_get_data_dir_ios()` on iOS.
     #[cfg(not(target_os = "ios"))]
     {
@@ -2072,6 +2074,11 @@ pub fn session_send_mouse(session_id: SessionID, msg: String) {
         let ctrl = m.get("ctrl").is_some();
         let shift = m.get("shift").is_some();
         let command = m.get("command").is_some();
+        #[cfg(target_os = "macos")]
+        let (alt, ctrl, command) = {
+            let virtual_mods = crate::platform::macos::remote_session::left_mouse_modifiers(session_id);
+            (alt || virtual_mods & 2 != 0, ctrl || virtual_mods & 1 != 0, command || virtual_mods & 4 != 0)
+        };
         let x = m
             .get("x")
             .map(|x| x.parse::<i32>().unwrap_or(0))

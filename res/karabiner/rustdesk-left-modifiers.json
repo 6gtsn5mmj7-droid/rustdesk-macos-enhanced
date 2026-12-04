@@ -1,0 +1,106 @@
+{
+  "title": "RustDesk for macOS",
+  "rules": [
+    {
+      "description": "RustDesk: Forward left Control, Option and Command to the remote Mac",
+      "manipulators": [
+        {
+          "type": "basic",
+          "from": {
+            "key_code": "left_control",
+            "modifiers": {
+              "optional": [
+                "left_option",
+                "left_command",
+                "left_shift",
+                "caps_lock"
+              ]
+            }
+          },
+          "to": [
+            {
+              "key_code": "f17"
+            }
+          ],
+          "conditions": [
+            {
+              "type": "frontmost_application_if",
+              "bundle_identifiers": [
+                "^com\\.carriez\\.rustdesk$"
+              ]
+            },
+            {
+              "type": "variable_if",
+              "name": "rustdesk_remote_left_modifiers",
+              "value": 1
+            }
+          ]
+        },
+        {
+          "type": "basic",
+          "from": {
+            "key_code": "left_option",
+            "modifiers": {
+              "optional": [
+                "left_control",
+                "left_command",
+                "left_shift",
+                "caps_lock"
+              ]
+            }
+          },
+          "to": [
+            {
+              "key_code": "f18"
+            }
+          ],
+          "conditions": [
+            {
+              "type": "frontmost_application_if",
+              "bundle_identifiers": [
+                "^com\\.carriez\\.rustdesk$"
+              ]
+            },
+            {
+              "type": "variable_if",
+              "name": "rustdesk_remote_left_modifiers",
+              "value": 1
+            }
+          ]
+        },
+        {
+          "type": "basic",
+          "from": {
+            "key_code": "left_command",
+            "modifiers": {
+              "optional": [
+                "left_control",
+                "left_option",
+                "left_shift",
+                "caps_lock"
+              ]
+            }
+          },
+          "to": [
+            {
+              "key_code": "f19"
+            }
+          ],
+          "conditions": [
+            {
+              "type": "frontmost_application_if",
+              "bundle_identifiers": [
+                "^com\\.carriez\\.rustdesk$"
+              ]
+            },
+            {
+              "type": "variable_if",
+              "name": "rustdesk_remote_left_modifiers",
+              "value": 1
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
