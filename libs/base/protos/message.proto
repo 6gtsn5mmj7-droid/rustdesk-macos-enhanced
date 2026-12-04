@@ -86,6 +86,7 @@ message LoginRequest {
   string avatar = 17;
   bytes trusted_device_v2_token = 18;
   bool trusted_device_v2_supported = 19;
+  bool request_better_display = 1001;
 }
 
 message Terminal {
@@ -137,6 +138,7 @@ message PeerInfo {
   // NOTE: Only support one-level dictionaries (for peer to update), and the key is of type string.
   string platform_additions = 12;
   WindowsSessions windows_sessions = 13;
+  uint32 better_display_id = 1001; // Active Quartz display selected for this connection.
 }
 
 message WindowsSession {  

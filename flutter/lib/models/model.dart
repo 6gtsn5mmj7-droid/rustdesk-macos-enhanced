@@ -1507,7 +1507,11 @@ class FfiModel with ChangeNotifier {
       // New monitor windows keep their selection in currentDisplay.
       var last = lastUserDisplay ?? _pi.currentDisplay;
       _pendingMacDisplay = null;
-      if (!isCache && _rememberMacDisplay) {
+      final linkedId = int.tryParse(evt['better_display_id']?.toString() ?? '');
+      if (_macRemoteDesktop && linkedId != null && linkedId > 0 &&
+          !isCache && _pi.tryGetDisplayIfNotAllDisplay(display: currentDisplay)?.macDisplayId == linkedId) {
+        last = currentDisplay;
+      } else if (!isCache && _rememberMacDisplay) {
         final pref = MacDisplayPreference.decode(bind.mainGetPeerFlutterOptionSync(
             id: peerId, k: MacDisplayPreference.key));
         if (pref == null) {

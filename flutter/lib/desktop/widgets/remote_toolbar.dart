@@ -1770,6 +1770,15 @@ class _DisplayMenuState extends State<_DisplayMenu> {
             ffi: widget.ffi,
             screenAdjustor: _screenAdjustor,
           ),
+        if (isMacOS && ffi.connType == ConnType.defaultConn &&
+            pi.platformAdditions['better_display'] == true)
+          CkbMenuButton(
+            value: bind.mainGetPeerFlutterOptionSync(id: id, k: 'better-display') != 'N',
+            onChanged: (value) => bind.sessionSetFlutterOption(
+                sessionId: ffi.sessionId, k: 'better-display', v: value == true ? 'Y' : 'N'),
+            child: const Text('BetterDisplay Pro'),
+            ffi: ffi,
+          ),
         if (showVirtualDisplayMenu(ffi) && ffi.connType == ConnType.defaultConn)
           _SubmenuButton(
             ffi: widget.ffi,

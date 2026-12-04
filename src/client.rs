@@ -3872,6 +3872,12 @@ impl LoginConfigHandler {
             my_name: display_name,
             my_platform,
             option: self.get_option_message(true).into(),
+            #[cfg(all(target_os = "macos", feature = "flutter"))]
+            request_better_display: self.conn_type == ConnType::DEFAULT_CONN
+                && self.get_ui_flutter("better-display") != "N"
+                && self.displays_as_individual_windows != "Y"
+                && self.use_all_my_displays_for_the_remote_session != "Y"
+                && !self.get_toggle_option("view-only"),
             session_id: self.session_id,
             version: crate::VERSION.to_string(),
             os_login,

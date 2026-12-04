@@ -388,6 +388,8 @@ pub struct Connection {
     control_permissions: Option<ControlPermissions>,
     last_test_delay: Option<Instant>,
     network_delay: u32,
+    #[cfg(target_os = "macos")]
+    better_display: Option<crate::platform::macos::better_display::Lease>,
     lock_after_session_end: bool,
     show_remote_cursor: bool,
     // by peer
@@ -603,6 +605,8 @@ impl Connection {
             control_permissions,
             last_test_delay: None,
             network_delay: 0,
+            #[cfg(target_os = "macos")]
+            better_display: None,
             lock_after_session_end: false,
             show_remote_cursor: false,
             follow_remote_cursor: false,
@@ -1185,6 +1189,11 @@ impl Connection {
                     conn.update_supported_encoding();
                 }
                 _ = test_delay_timer.tick() => {
+                    #[cfg(target_os = "macos")]
+                    if conn.better_display.is_some() {
+                        let enabled = conn.peer_keyboard_enabled();
+                        crate::platform::better_display::renew(&mut conn.better_display, enabled, last_recv_time.elapsed()).await;
+                    }
                     if last_recv_time.elapsed() >= SEC30 {
                         conn.on_close("Timeout", true).await;
                         break;
@@ -1995,6 +2004,7 @@ impl Connection {
         }
         #[cfg(target_os = "macos")]
         {
+            platform_additions.insert("better_display".into(), json!(true));
             platform_additions.insert(
                 "supported_privacy_mode_impl".into(),
                 json!(privacy_mode::get_supported_privacy_mode_impl()),
@@ -2146,7 +2156,18 @@ impl Connection {
 
             try_activate_screen();
 
-            match super::display_service::update_get_sync_displays_on_login().await {
+            #[cfg(target_os = "macos")]
+            let displays = if self.lr.request_better_display {
+                let enabled = self.peer_keyboard_enabled();
+                crate::platform::better_display::initial_displays(
+                    &self.lr, enabled, &mut self.better_display, &mut pi,
+                ).await
+            } else {
+                super::display_service::update_get_sync_displays_on_login().await
+            };
+            #[cfg(not(target_os = "macos"))]
+            let displays = super::display_service::update_get_sync_displays_on_login().await;
+            match displays {
                 Err(err) => {
                     res.set_error(format!("{}", err));
                 }
@@ -5323,10 +5344,17 @@ impl Connection {
             && !raii::AuthedConnID::session_reconnected(self.inner.id(), &self.session_key())
         {
             #[cfg(target_os = "macos")]
-            privacy_mode::macos::turn_off_before_lock(self.inner.id());
+            {
+                privacy_mode::macos::turn_off_before_lock(self.inner.id());
+                if let Some(lease) = self.better_display.take() {
+                    lease.release().await;
+                }
+            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             lock_screen().await;
         }
+        #[cfg(target_os = "macos")]
+        drop(self.better_display.take()); // EOF allows a short reconnect grace on unlocked closes.
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let data = if self.chat_unanswered || self.file_transferred && cfg!(feature = "flutter") {
             ipc::Data::Disconnected
