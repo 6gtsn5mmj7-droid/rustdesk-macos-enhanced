@@ -304,6 +304,8 @@ pub fn will_session_close_close_session(session_id: SessionID) -> SyncReturn<boo
 }
 
 pub fn session_close(session_id: SessionID) {
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::remote_session::set_shortcut_capture(session_id, false);
     if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
         crate::keyboard::shortcuts::clear_session_state(&session_id);
         // `release_remote_keys` is not required for mobile platforms in common cases.
@@ -667,6 +669,15 @@ pub fn session_enter_or_leave(_session_id: SessionID, _enter: bool) -> SyncRetur
         // Use the full per-window UUID (not lc.session_id which is per-connection)
         // so that two windows viewing the same peer get distinct grab owners.
         let window_id = _session_id.as_u128();
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::remote_session::set_shortcut_capture(
+            _session_id,
+            _enter && session.is_default()
+                && session.peer_platform() == "Mac OS"
+                && *session.server_keyboard_enabled.read().unwrap()
+                && !session.lc.read().unwrap().view_only.v,
+        );
+
         if _enter {
             set_cur_session_id_(_session_id, &keyboard_mode);
             crate::keyboard::client::change_grab_status(

@@ -107,6 +107,9 @@ class _RemotePageState extends State<RemotePage>
   AppLifecycleState? _macOSLifecycleState;
   bool _macOSLocalFocusLost = false;
   bool _macOSInputActive = false;
+  bool _macOSControlsPeer = false;
+  final _macOSVideoRecovery = MacOSVideoRecovery();
+  StreamSubscription<bool>? _macOSOverlaySubscription;
   bool _macOSInputSuppressed = false;
   final _macOSFullScreenFocusRecovery = MacOSFullScreenFocusRecovery();
   bool _macOSExplicitFocusRequestPending = false;
@@ -158,6 +161,12 @@ class _RemotePageState extends State<RemotePage>
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
       WidgetsBinding.instance.addObserver(this);
+      _ffi.ffiModel.addListener(_onMacOSControlChanged);
+      _ffi.imageModel.addListener(_paintVisibleMacOSFrame);
+      _macOSOverlaySubscription =
+          _blockableOverlayState.middleBlocked.listen((blocked) {
+        if (blocked && mounted) _syncMacOSKeyboardGrab();
+      });
       _tabStateSubscription =
           widget.tabController?.state.listen(_onMacOSTabStateChanged);
     }
@@ -301,6 +310,49 @@ class _RemotePageState extends State<RemotePage>
     return stateGlobal.isFocused.value && !_isWindowBlur && _isSelectedTab;
   }
 
+  bool get _remoteSurfaceMayTakeFocus {
+    final focus = FocusManager.instance.primaryFocus;
+    return focus == null ||
+        focus == _rawKeyFocusNode ||
+        (focus is FocusScopeNode && _rawKeyFocusNode.ancestors.contains(focus));
+  }
+
+  void _onMacOSControlChanged() {
+    final model = _ffi.ffiModel;
+    final canControl = model.pi.platform == kPeerPlatformMacOS &&
+        model.keyboard &&
+        !model.viewOnly;
+    if (canControl == _macOSControlsPeer) return;
+    _macOSControlsPeer = canControl;
+    if (canControl && _remoteSurfaceMayTakeFocus) _macOSLocalFocusLost = false;
+    _syncMacOSKeyboardGrab(reassert: true);
+  }
+
+  void _paintVisibleMacOSFrame() {
+    final binding = WidgetsBinding.instance;
+    // Some Flutter builds suspend ordinary frame scheduling while a secondary
+    // engine still reports hidden after its native window has regained focus.
+    if (!binding.framesEnabled && binding.lifecycleState == AppLifecycleState.hidden &&
+        _isMacOSKeyboardContextActive && _ffi.ffiModel.pi.platform == kPeerPlatformMacOS) {
+      binding.scheduleForcedFrame();
+    }
+  }
+
+  void _refreshMacOSVideoIfNeeded() {
+    if (!_isMacOSKeyboardContextActive ||
+        !_macOSVideoRecovery.resume(DateTime.now())) {
+      return;
+    }
+    final pi = _ffi.ffiModel.pi;
+    if (pi.platform == kPeerPlatformMacOS &&
+        pi.isSet.isTrue &&
+        pi.displays.isNotEmpty &&
+        !_ffi.closed) {
+      WidgetsBinding.instance.scheduleForcedFrame();
+      sessionRefreshVideo(sessionId, pi);
+    }
+  }
+
   void _onMacOSTabStateChanged(DesktopTabState _) {
     if (!_isSelectedTab) {
       _macOSFullScreenFocusRecovery.cancel();
@@ -311,6 +363,7 @@ class _RemotePageState extends State<RemotePage>
     // page releases first; a late leave from it can disable the new session.
     scheduleMicrotask(() {
       if (mounted) {
+        _refreshMacOSVideoIfNeeded();
         _syncMacOSKeyboardGrab(reassert: true);
       }
     });
@@ -362,13 +415,16 @@ class _RemotePageState extends State<RemotePage>
     final lifecycleAllowsInput = allowInactiveLifecycle ||
         _macOSLifecycleState == null ||
         _macOSLifecycleState == AppLifecycleState.resumed;
-    // Input stays pointer-gated except for focused fullscreen recovery, which
-    // compensates when macOS omits PointerEnter during a Space switch.
+    // A controllable Mac session keeps remote shortcuts while its surface has
+    // focus, including when the pointer leaves the image for the toolbar.
     final shouldFocus = lifecycleAllowsInput &&
         _isMacOSKeyboardContextActive &&
         !_macOSInputSuppressed &&
         _blockableOverlayState.middleBlocked.isFalse &&
-        _cursorOverImage.value &&
+        (_cursorOverImage.value ||
+            (_macOSControlsPeer &&
+                !_ffi.inputModel.relativeMouseMode.value &&
+                _remoteSurfaceMayTakeFocus)) &&
         !_macOSLocalFocusLost;
     final hasFocus = _rawKeyFocusNode.hasPrimaryFocus;
     final shouldActivateInput = shouldFocus && hasFocus;
@@ -411,6 +467,7 @@ class _RemotePageState extends State<RemotePage>
         stateGlobal.fullscreen.isTrue &&
         contextActive;
     final canRestore = contextActive &&
+        (!_macOSControlsPeer || _remoteSurfaceMayTakeFocus) &&
         _blockableOverlayState.middleBlocked.isFalse &&
         (_cursorOverImage.value || shouldInferPointerInside);
     if (!_macOSFullScreenFocusRecovery.consume(generation)) return;
@@ -465,7 +522,11 @@ class _RemotePageState extends State<RemotePage>
     super.didChangeAppLifecycleState(state);
     if (!isMacOS || _macOSLifecycleState == state) return;
     _macOSLifecycleState = state;
+    if (state == AppLifecycleState.hidden) {
+      _macOSVideoRecovery.leave(DateTime.now());
+    }
     if (state == AppLifecycleState.resumed) {
+      _refreshMacOSVideoIfNeeded();
       _syncMacOSKeyboardGrab(reassert: true);
     } else if (_macOSInputActive) {
       _ffi.inputModel.enterOrLeave(false);
@@ -494,6 +555,7 @@ class _RemotePageState extends State<RemotePage>
     }
     if (isMacOS) {
       _macOSFullScreenFocusRecovery.cancel();
+      _macOSVideoRecovery.leave(DateTime.now());
       // A blur or Space switch may not emit PointerExit, so cursor state alone
       // cannot prevent the old remote surface from reclaiming the keyboard.
       _macOSLocalFocusLost = true;
@@ -523,9 +585,14 @@ class _RemotePageState extends State<RemotePage>
     }
     if (isMacOS) stateGlobal.getInputSource(force: true);
     stateGlobal.isFocused.value = true;
+    if (isMacOS && _isSelectedTab) {
+      if (_macOSControlsPeer && _remoteSurfaceMayTakeFocus) {
+        _macOSLocalFocusLost = false;
+      }
+      _refreshMacOSVideoIfNeeded();
+    }
 
-    // Normal macOS windows wait for PointerEnter or PointerDown. A focused
-    // fullscreen Space queues delayed recovery; if this window blurs again, the
+    // A focused fullscreen Space queues delayed recovery; if this window blurs again, the
     // pending recovery is cancelled before native input can reactivate.
     // Regression: switch directly between fullscreen remote Spaces without
     // moving or clicking; only the newly focused session may receive input.
@@ -663,6 +730,9 @@ class _RemotePageState extends State<RemotePage>
       if (closeSession) {
         _releaseMacOSRemoteInput();
       }
+      _macOSOverlaySubscription?.cancel();
+      _ffi.ffiModel.removeListener(_onMacOSControlChanged);
+      _ffi.imageModel.removeListener(_paintVisibleMacOSFrame);
       _tabStateSubscription?.cancel();
       WidgetsBinding.instance.removeObserver(this);
     }
@@ -963,6 +1033,7 @@ class _RemotePageState extends State<RemotePage>
           if (!stateGlobal.isFocused.value) {
             stateGlobal.isFocused.value = true;
           }
+          _refreshMacOSVideoIfNeeded();
           _cursorOverImage.value = true;
           _macOSLocalFocusLost = false;
           stateGlobal.getInputSource(force: true);

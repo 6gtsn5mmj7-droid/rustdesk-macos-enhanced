@@ -321,6 +321,35 @@ pub mod client {
         }
     }
 
+    // The native tap sees the button before Flutter queues the corresponding
+    // mouse packet. Repair keys here while subsequent key events are still ordered.
+    #[cfg(all(target_os = "macos", feature = "flutter"))]
+    pub(super) fn release_stale_mac_modifiers() {
+        use crate::platform::macos::remote_session::{key_is_down, stale_modifier_release};
+        let grab = GRAB_STATE.lock().unwrap();
+        let id = flutter::get_cur_session_id();
+        if grab.owner != Some(id.as_u128()) {
+            return;
+        }
+        let Some(session) = flutter::sessions::get_session_by_session_id(&id) else {
+            return;
+        };
+        if session.peer_platform() != "Mac OS"
+            || !*session.server_keyboard_enabled.read().unwrap()
+            || session.lc.read().unwrap().view_only.v
+        {
+            return;
+        }
+        let releases: Vec<_> = TO_RELEASE.lock().unwrap().values()
+            .filter_map(|event| stale_modifier_release(event, key_is_down)).collect();
+        for event in releases {
+            if event.event_type == EventType::KeyRelease(Key::Alt) {
+                unsafe { IS_LEFT_OPTION_DOWN = false };
+            }
+            process_event_with_session(&session.get_keyboard_mode(), &event, None, &session, id);
+        }
+    }
+
     pub fn process_event(keyboard_mode: &str, event: &Event, lock_modes: Option<i32>) {
         // Shortcut intercept — must come before any wire encoding.
         // A press that fires a shortcut is consumed, and so are its auto repeats
@@ -675,6 +704,20 @@ fn start_grab_loop() {
 
             let _scan_code = event.position_code;
             let _code = event.platform_code as KeyCode;
+            // rdev compares the entire flags word to infer a modifier edge.
+            // An apparent duplicate down can in fact be the missing release.
+            #[cfg(all(target_os = "macos", feature = "flutter"))]
+            let (event, is_press) = if KEYBOARD_HOOKED.load(Ordering::SeqCst)
+                && is_press && is_modifier(&key) && is_long_press(&event)
+                && get_peer_platform() == "Mac OS"
+                && !crate::platform::macos::remote_session::key_is_down(_code)
+            {
+                let mut release = event;
+                release.event_type = EventType::KeyRelease(key);
+                (release, false)
+            } else {
+                (event, is_press)
+            };
 
             #[cfg(feature = "flutter")]
             if should_block_relative_mouse_shortcut(key, is_press) {
@@ -726,6 +769,11 @@ fn start_grab_loop() {
         let func = move |event: Event| match event.event_type {
             EventType::KeyPress(key) => try_handle_keyboard(event, key, true),
             EventType::KeyRelease(key) => try_handle_keyboard(event, key, false),
+            #[cfg(all(target_os = "macos", feature = "flutter"))]
+            EventType::ButtonPress(_) if KEYBOARD_HOOKED.load(Ordering::SeqCst) => {
+                client::release_stale_mac_modifiers();
+                Some(event)
+            }
             _ => Some(event),
         };
         #[cfg(target_os = "macos")]

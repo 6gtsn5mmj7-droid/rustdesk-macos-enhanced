@@ -11,6 +11,24 @@
 #include <mutex>
 #include <string>
 
+extern "C" uintptr_t MacBeginRemoteActivity() {
+    @autoreleasepool {
+        id token = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                                                                  reason:@"Active RustDesk remote desktop session"];
+        return reinterpret_cast<uintptr_t>([token retain]);
+    }
+}
+
+extern "C" void MacEndRemoteActivity(uintptr_t token) {
+    @autoreleasepool {
+        id activity = reinterpret_cast<id>(token);
+        if (activity) {
+            [[NSProcessInfo processInfo] endActivity:activity];
+            [activity release];
+        }
+    }
+}
+
 extern "C" bool CanUseNewApiForScreenCaptureCheck() {
     #ifdef NO_InputMonitoringAuthStatus
     return false;

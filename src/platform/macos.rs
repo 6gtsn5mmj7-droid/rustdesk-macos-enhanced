@@ -2,6 +2,8 @@
 // https://github.com/servo/core-foundation-rs
 // https://github.com/rust-windowing/winit
 
+#[cfg(feature = "flutter")]
+pub(crate) mod remote_session;
 mod update_temp;
 mod verified_dmg;
 

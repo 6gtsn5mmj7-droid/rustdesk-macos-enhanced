@@ -90,6 +90,8 @@ pub struct Remote<T: InvokeUiSession> {
     // The connection loop clears this when handling its result or a live clipboard update.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     initial_clipboard_pending: bool,
+    #[cfg(all(target_os = "macos", feature = "flutter"))]
+    mac_lock_chord_pending: bool,
     first_frame: bool,
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     client_conn_id: i32, // used for file clipboard
@@ -142,6 +144,8 @@ impl<T: InvokeUiSession> Remote<T> {
             is_connected: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             initial_clipboard_pending: false,
+            #[cfg(all(target_os = "macos", feature = "flutter"))]
+            mac_lock_chord_pending: false,
             first_frame: false,
             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
             client_conn_id: 0,
@@ -210,6 +214,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     .lock()
                     .unwrap()
                     .set_connected();
+                #[cfg(all(target_os = "macos", feature = "flutter"))]
+                let _activity = self.handler.is_default()
+                    .then(crate::platform::macos::remote_session::RemoteActivity::begin);
                 let is_secured = peer.is_secured();
                 let trust = crate::trusted_devices::client::Session::new(
                     &self.handler.lc.read().unwrap(),
@@ -811,6 +818,24 @@ impl<T: InvokeUiSession> Remote<T> {
                     )
                 {
                     return true;
+                }
+                #[cfg(all(target_os = "macos", feature = "flutter"))]
+                if self.mac_lock_chord_pending
+                    && (matches!(&msg.union, Some(message::Union::KeyEvent(_)))
+                        || matches!(&msg.union, Some(message::Union::MouseEvent(m))
+                            if m.mask & crate::common::input::MOUSE_TYPE_MASK == crate::common::input::MOUSE_TYPE_DOWN))
+                    && *self.handler.server_keyboard_enabled.read().unwrap()
+                    && !self.handler.lc.read().unwrap().view_only.v
+                {
+                    use crate::platform::macos::remote_session::{key_is_down, lock_chord_releases};
+                    self.mac_lock_chord_pending = false;
+                    let swap = self.handler.get_toggle_option("allow_swap_key".to_owned());
+                    for release in lock_chord_releases(swap, key_is_down) {
+                        if let Err(err) = peer.send(&release).await {
+                            self.handler.on_error(&err.to_string());
+                            return false;
+                        }
+                    }
                 }
                 match &msg.union {
                     Some(message::Union::Cliprdr(_)) if !self.is_connected => {
@@ -1820,6 +1845,12 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handler.load_last_jobs();
                         }
 
+                        #[cfg(all(target_os = "macos", feature = "flutter"))]
+                        {
+                            self.mac_lock_chord_pending = peer_platform == "Mac OS"
+                                && self.handler.is_default()
+                                && self.handler.lc.read().unwrap().lock_after_session_end.v;
+                        }
                         self.is_connected = true;
                     }
                     _ => {}
