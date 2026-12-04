@@ -2584,19 +2584,6 @@ class _KeyboardMenu extends StatelessWidget {
               keyboardMode(),
               localKeyboardType(),
               inputSource(),
-              if (isMacOS && pi.platform == kPeerPlatformMacOS && !ffiModel.viewOnly)
-                for (final key in ['Space', 'Tab'])
-                  MenuButton(
-                    ffi: ffi,
-                    child: Text("${translate('Send')} Control+$key"),
-                    onPressed: () {
-                      if (!ffiModel.keyboard || ffiModel.viewOnly) return;
-                      bind.sessionInputKey(
-                          sessionId: ffi.sessionId, name: 'Control+$key',
-                          down: false, press: true, alt: false, ctrl: false,
-                          shift: false, command: false);
-                    },
-                  ),
               Divider(),
               viewMode(),
               if ([kPeerPlatformWindows, kPeerPlatformMacOS, kPeerPlatformLinux]

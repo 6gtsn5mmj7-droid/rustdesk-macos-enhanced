@@ -2,13 +2,15 @@
 use base::message_proto::{ControlKey, KeyEvent, KeyboardMode, Message};
 use hbb_common::SessionID;
 use rdev::{CGEventSourceStateID, VirtualInput};
-use std::{cell::Cell, ffi::c_void};
+use std::cell::Cell;
 
 #[link(name = "Carbon", kind = "framework")]
 extern "C" {
-    fn PushSymbolicHotKeyMode(mode: u32) -> *mut c_void;
-    fn PopSymbolicHotKeyMode(token: *mut c_void);
-    fn MacSetControlShortcuts(send: Option<extern "C" fn(u16, bool) -> bool>) -> bool;
+    fn MacSetRemoteShortcuts(
+        send: Option<extern "C" fn(u16, bool) -> bool>,
+        reserve_space: bool,
+        rearm: bool,
+    ) -> i32;
     fn MacBeginRemoteActivity() -> usize;
     fn MacEndRemoteActivity(token: usize);
 }
@@ -29,41 +31,50 @@ impl Drop for RemoteActivity {
 
 thread_local! {
     // Carbon and the HID tap both run on the main thread.
-    static OWNER: Cell<Option<(SessionID, *mut c_void)>> = Cell::new(None);
+    static OWNER: Cell<Option<SessionID>> = Cell::new(None);
 }
 
-extern "C" fn forward_control_shortcut(code: u16, start_control: bool) -> bool {
+extern "C" fn forward_shortcut(code: u16, start_modifier: bool) -> bool {
     use crate::{flutter, keyboard::shortcuts};
 
-    let Some((id, _)) = OWNER.with(Cell::get) else {
+    let Some(id) = OWNER.with(Cell::get) else {
         return false;
     };
     let Some(session) = flutter::sessions::get_session_by_session_id(&id) else {
         return false;
     };
     // Flush the former owner's modifier even if focus or view-only changed.
-    if code == rdev::kVK_Control {
-        return queue_keys(&session, [control_edge(false)]);
-    }
-    let (key, remote_key) = match code {
-        rdev::kVK_Space => ("space", ControlKey::Space),
-        rdev::kVK_Tab => ("tab", ControlKey::Tab),
+    let (key, binding_modifier, modifier, remote_key) = match code {
+        rdev::kVK_Control => {
+            return queue_keys(&session, [modifier_edge(ControlKey::Control, false)])
+        }
+        rdev::kVK_Command => return queue_keys(&session, [modifier_edge(ControlKey::Meta, false)]),
+        rdev::kVK_Space => (
+            "space",
+            shortcuts::Modifier::Ctrl,
+            ControlKey::Control,
+            ControlKey::Space,
+        ),
+        rdev::kVK_Tab => (
+            "tab",
+            shortcuts::Modifier::Primary,
+            ControlKey::Meta,
+            ControlKey::Tab,
+        ),
         _ => return false,
     };
-    if id != flutter::get_cur_session_id() || !can_control_mac(&session) {
-        return false;
-    }
-    if shortcuts::match_normalized(key, &[shortcuts::Modifier::Ctrl], &shortcuts::current())
-        .is_some()
+    if id != flutter::get_cur_session_id()
+        || !can_control_mac(&session)
+        || shortcuts::match_normalized(key, &[binding_modifier], &shortcuts::current()).is_some()
     {
         return false;
     }
     queue_keys(
         &session,
-        start_control
-            .then(|| control_edge(true))
+        start_modifier
+            .then(|| modifier_edge(modifier, true))
             .into_iter()
-            .chain(std::iter::once(shortcut_press(remote_key))),
+            .chain(std::iter::once(shortcut_press(remote_key, modifier))),
     )
 }
 
@@ -79,23 +90,23 @@ fn can_control_mac(session: &crate::flutter::FlutterSession) -> bool {
         && !session.lc.read().unwrap().view_only.v
 }
 
-fn control_edge(down: bool) -> KeyEvent {
+fn modifier_edge(modifier: ControlKey, down: bool) -> KeyEvent {
     let mut event = KeyEvent::new();
-    event.set_control_key(ControlKey::Control);
+    event.set_control_key(modifier);
     event.mode = KeyboardMode::Legacy.into();
     event.down = down;
     if down {
-        event.modifiers.push(ControlKey::Control.into());
+        event.modifiers.push(modifier.into());
     }
     event
 }
 
-fn shortcut_press(key: ControlKey) -> KeyEvent {
+fn shortcut_press(key: ControlKey, modifier: ControlKey) -> KeyEvent {
     let mut event = KeyEvent::new();
     event.set_control_key(key);
     event.mode = KeyboardMode::Legacy.into();
     event.press = true;
-    event.modifiers.push(ControlKey::Control.into());
+    event.modifiers.push(modifier.into());
     event
 }
 
@@ -114,14 +125,42 @@ fn queue_keys(
     })
 }
 
-// The keyboard menu has no hardware Control release. Supply both edges so
-// macOS commits the input-source selection and returns to ordinary typing.
-pub fn send_control_shortcut(session: &crate::flutter::FlutterSession, key: ControlKey) -> bool {
-    can_control_mac(session)
-        && queue_keys(
-            session,
-            [control_edge(true), shortcut_press(key), control_edge(false)],
-        )
+fn arm_native_capture(rearm: bool) {
+    use crate::keyboard::shortcuts;
+    let reserve =
+        shortcuts::match_normalized("space", &[shortcuts::Modifier::Ctrl], &shortcuts::current())
+            .is_none();
+    let status = unsafe { MacSetRemoteShortcuts(Some(forward_shortcut), reserve, rearm) };
+    if status < 0 {
+        hbb_common::throttled_log!(
+            std::time::Duration::from_secs(15),
+            warn,
+            "macOS shortcut capture deferred: {}",
+            match status {
+                -1 => "app inactive",
+                -2 => "no eligible key window",
+                _ => "another window owns capture",
+            }
+        );
+    } else {
+        hbb_common::throttled_log!(
+            std::time::Duration::from_secs(30),
+            info,
+            "macOS shortcut capture: HID={}, AppKit={}, Ctrl+Space registration={}, AX={}",
+            status & 1 != 0,
+            status & 2 != 0,
+            status & 4 != 0,
+            status & 8 != 0
+        );
+    }
+}
+
+pub fn rearm_focused_shortcuts(id: SessionID) {
+    dispatch::Queue::main().exec_async(move || {
+        if OWNER.with(Cell::get) == Some(id) && crate::flutter::get_cur_session_id() == id {
+            arm_native_capture(true);
+        }
+    });
 }
 
 pub fn set_shortcut_capture(id: SessionID, active: bool) {
@@ -133,38 +172,25 @@ pub fn set_shortcut_capture(id: SessionID, active: bool) {
         if crate::flutter::sessions::get_session_by_session_id(&id).is_none() {
             return;
         }
-        OWNER.with(|owner| unsafe {
-            let token = match owner.get() {
-                Some((previous, token)) => {
-                    if previous != id {
-                        MacSetControlShortcuts(None);
-                    }
-                    token
+        OWNER.with(|owner| {
+            if let Some(previous) = owner.get() {
+                if previous != id {
+                    release_capture(previous);
                 }
-                None => PushSymbolicHotKeyMode(1), // kHIHotKeyModeAllDisabled
-            };
-            owner.set(Some((id, token)));
-            if !MacSetControlShortcuts(Some(forward_control_shortcut)) {
-                hbb_common::throttled_log!(
-                    std::time::Duration::from_secs(30),
-                    warn,
-                    "macOS Control shortcut tap unavailable for focused window"
-                );
             }
+            owner.set(Some(id));
+            arm_native_capture(false);
         });
     });
 }
 
 fn release_capture(id: SessionID) {
-    OWNER.with(|owner| unsafe {
-        if let Some((current, token)) = owner.get() {
-            if id == current {
-                MacSetControlShortcuts(None);
-                owner.set(None);
-                if !token.is_null() {
-                    PopSymbolicHotKeyMode(token);
-                }
+    OWNER.with(|owner| {
+        if owner.get() == Some(id) {
+            unsafe {
+                MacSetRemoteShortcuts(None, false, false);
             }
+            owner.set(None);
         }
     });
 }
@@ -227,43 +253,29 @@ mod tests {
     use base::message_proto::message;
 
     #[test]
-    fn control_shortcuts_queue_one_complete_remote_press_only_on_a_live_session() {
-        use hbb_common::tokio::sync::mpsc;
-        let session = crate::flutter::FlutterSession::default();
-        session.lc.write().unwrap().get_config().info.platform = "Mac OS".into();
-        *session.server_keyboard_enabled.write().unwrap() = true;
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        *session.sender.write().unwrap() = Some(tx);
-        assert!(!send_control_shortcut(&session, ControlKey::Space));
-        session
-            .connection_round_state
-            .lock()
-            .unwrap()
-            .set_connected();
-        for key in [ControlKey::Space, ControlKey::Tab] {
-            assert!(send_control_shortcut(&session, key));
-            for (code, down, press) in [
-                (ControlKey::Control, true, false),
-                (key, false, true),
-                (ControlKey::Control, false, false),
-            ] {
-                let crate::client::Data::Message(message) = rx.try_recv().unwrap() else {
-                    panic!("expected input")
-                };
-                let Some(message::Union::KeyEvent(e)) = message.union else {
-                    panic!("expected key")
-                };
-                assert_eq!((e.control_key(), e.down, e.press), (code, down, press));
-                assert_eq!(e.mode.enum_value(), Ok(KeyboardMode::Legacy));
-                assert_eq!(
-                    e.modifiers.contains(&ControlKey::Control.into()),
-                    down || press
-                );
-            }
+    fn system_shortcuts_send_the_correct_modifier_and_release_it() {
+        for (key, modifier) in [
+            (ControlKey::Tab, ControlKey::Meta),
+            (ControlKey::Space, ControlKey::Control),
+        ] {
+            let mut events = [
+                modifier_edge(modifier, true),
+                shortcut_press(key, modifier),
+                modifier_edge(modifier, false),
+            ]
+            .into_iter();
+            let down = events.next().unwrap();
+            assert_eq!((down.control_key(), down.down), (modifier, true));
+            let press = events.next().unwrap();
+            assert_eq!((press.control_key(), press.press), (key, true));
+            assert_eq!(press.modifiers, [modifier.into()]);
+            let up = events.next().unwrap();
+            assert_eq!(
+                (up.control_key(), up.down, up.press),
+                (modifier, false, false)
+            );
+            assert!(up.modifiers.is_empty());
         }
-        session.lc.write().unwrap().get_config().view_only.v = true;
-        assert!(!send_control_shortcut(&session, ControlKey::Tab));
-        assert!(rx.try_recv().is_err());
     }
 
     #[test]

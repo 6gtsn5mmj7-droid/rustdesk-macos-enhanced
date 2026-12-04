@@ -1,93 +1,168 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 
-// Owned by the main run loop, for the duration of a focused remote surface.
-using SendShortcut = bool (*)(uint16_t, bool);
+// All state and callbacks belong to the main run loop and one remote window.
+using Sender = bool (*)(uint16_t, bool);
+struct Shortcut {
+    CGKeyCode key, modifier;
+    CGEventFlags flag;
+    int heldKey = -1;
+    bool remoteModifierDown = false;
+};
+static Shortcut inputSource{kVK_Space, kVK_Control, kCGEventFlagMaskControl};
+static Shortcut switchApp{kVK_Tab, kVK_Command, kCGEventFlagMaskCommand};
+static Sender sendKey;
+static NSInteger windowNumber;
 static CFMachPortRef tap;
 static CFRunLoopSourceRef source;
-static NSInteger windowNumber;
-static unsigned held;
-static SendShortcut sendShortcut;
-static bool remoteControlDown;
+static id localMonitor, resignObserver;
+static EventHotKeyRef spaceHotKey;
+static EventHandlerRef spaceHandler;
+static void *symbolicMode;
+static bool remappedFunctionKeys;
+static constexpr UInt32 hotKeySignature = 'RdSk';
 
-static void finishControl() {
-    if (remoteControlDown) {
-        remoteControlDown = false;
-        sendShortcut(kVK_Control, false);
+static bool focused() {
+    NSWindow *w = NSApp.keyWindow;
+    return sendKey && NSApp.active && w && w.windowNumber == windowNumber &&
+           !NSApp.modalWindow && !w.attachedSheet;
+}
+
+static void finish(Shortcut &shortcut) {
+    if (shortcut.remoteModifierDown) {
+        shortcut.remoteModifierDown = false;
+        sendKey(shortcut.modifier, false);
     }
 }
 
-static CGEventRef onKey(CGEventTapProxy, CGEventType type, CGEventRef event, void *) {
+static bool press(Shortcut &s, CGKeyCode physicalKey) {
+    if (!sendKey(s.key, !s.remoteModifierDown)) return false;
+    s.remoteModifierDown = true;
+    s.heldKey = physicalKey;
+    return true;
+}
+
+static bool consume(CGEventType type, CGEventRef event) {
+    if (!event || !focused()) return false;
+    // Local RustDesk server injection carries enigo::ENIGO_INPUT_EXTRA_VALUE.
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == 100) return false;
+    const auto flags = CGEventGetFlags(event);
+    if (!(flags & inputSource.flag)) finish(inputSource);
+    if (!(flags & switchApp.flag)) finish(switchApp);
+    if (type != kCGEventKeyDown && type != kCGEventKeyUp) return false;
+    const auto code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    // Optional app-specific remappers can use non-reserved keys while leaving
+    // the physical modifiers down. Apple function-key events can include Fn.
+    const bool alias = remappedFunctionKeys && (code == kVK_F18 || code == kVK_F19);
+    if (!alias && code != inputSource.key && code != switchApp.key) return false;
+    auto &s = (code == inputSource.key || code == kVK_F18) ? inputSource : switchApp;
+    if (type == kCGEventKeyUp) {
+        if (s.heldKey != code) return false;
+        s.heldKey = -1;
+        return true;
+    }
+    if (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat)) return s.heldKey == code;
+    const CGEventFlags mask = kCGEventFlagMaskControl | kCGEventFlagMaskCommand |
+        kCGEventFlagMaskShift | kCGEventFlagMaskAlternate | (alias ? 0 : kCGEventFlagMaskSecondaryFn);
+    return (flags & mask) == s.flag && press(s, code);
+}
+
+static CGEventRef onTap(CGEventTapProxy, CGEventType type, CGEventRef event, void *) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        finishControl();
-        held = 0;
+        finish(inputSource);
+        finish(switchApp);
+        inputSource.heldKey = switchApp.heldKey = -1;
         if (tap) CGEventTapEnable(tap, true);
         return event;
     }
-    NSWindow *window = NSApp.keyWindow;
-    if (!event || !NSApp.active || NSApp.modalWindow || !window || window.attachedSheet ||
-        window.windowNumber != windowNumber) {
-        finishControl();
-        return event;
-    }
-    const int64_t key = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-    const unsigned bit = key == kVK_Space ? 1 : key == kVK_Tab ? 2 : 0;
-    // A local RustDesk server may also be posting remote input in this login session.
-    // enigo::ENIGO_INPUT_EXTRA_VALUE marks those events on macOS.
-    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == 100) return event;
-    const CGEventFlags flags = CGEventGetFlags(event);
-    if (!(flags & kCGEventFlagMaskControl)) finishControl();
-    if (!bit || type == kCGEventFlagsChanged) return event;
-    if (type == kCGEventKeyUp) {
-        if (!(held & bit)) return event;
-        held &= ~bit;
-        return nullptr;
-    }
-    if (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat))
-        return (held & bit) ? nullptr : event;
-    held &= ~bit;
-    const CGEventFlags mask = kCGEventFlagMaskControl | kCGEventFlagMaskAlternate |
-                              kCGEventFlagMaskCommand | kCGEventFlagMaskShift |
-                              kCGEventFlagMaskSecondaryFn;
-    if ((flags & mask) != kCGEventFlagMaskControl || !sendShortcut(key, !remoteControlDown))
-        return event;
-    // A RustDesk press packet includes the matching remote key-up even on focus loss.
-    remoteControlDown = true;
-    held |= bit;
-    return nullptr;
+    return consume(type, event) ? nullptr : event;
 }
 
-extern "C" bool MacSetControlShortcuts(SendShortcut send) {
-    NSWindow *window = NSApp.keyWindow;
-    if (!send || !window || !NSApp.active) {
-        finishControl();
-        if (tap) {
-            CFMachPortInvalidate(tap);
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
-            CFRelease(source);
-            CFRelease(tap);
-            tap = nullptr;
-        }
-        held = 0;
-        sendShortcut = nullptr;
-        return !send;
+static OSStatus onHotKey(EventHandlerCallRef, EventRef e, void *) {
+    EventHotKeyID id{};
+    if (!focused() || GetEventParameter(e, kEventParamDirectObject, typeEventHotKeyID,
+            nullptr, sizeof(id), nullptr, &id) != noErr || id.signature != hotKeySignature || id.id != 1)
+        return eventNotHandledErr;
+    if (GetEventKind(e) == kEventHotKeyPressed) {
+        if (inputSource.heldKey != kVK_Space && !press(inputSource, kVK_Space)) return eventNotHandledErr;
+    } else {
+        if (inputSource.heldKey != kVK_Space) return eventNotHandledErr;
+        inputSource.heldKey = -1;
+        // Carbon reports the main key's release, which can precede Control-up.
+        if (!(NSEvent.modifierFlags & NSEventModifierFlagControl)) finish(inputSource);
     }
-    if (tap) return windowNumber == window.windowNumber;
-    windowNumber = window.windowNumber;
-    sendShortcut = send;
-    tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
-                           CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
-                           CGEventMaskBit(kCGEventFlagsChanged),
-                           onKey, nullptr);
-    if (!tap) return false;
-    source = CFMachPortCreateRunLoopSource(nullptr, tap, 0);
-    if (!source) {
+    return noErr;
+}
+
+static void stopCapture() {
+    if (spaceHotKey) { UnregisterEventHotKey(spaceHotKey); spaceHotKey = nullptr; }
+    if (spaceHandler) { RemoveEventHandler(spaceHandler); spaceHandler = nullptr; }
+    if (localMonitor) { [NSEvent removeMonitor:localMonitor]; localMonitor = nil; }
+    if (resignObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:resignObserver];
+        resignObserver = nil;
+    }
+    if (tap) {
         CFMachPortInvalidate(tap);
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+        CFRelease(source);
         CFRelease(tap);
         tap = nullptr;
-        return false;
     }
-    CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
-    CGEventTapEnable(tap, true);
-    return true;
+    if (symbolicMode) { PopSymbolicHotKeyMode(symbolicMode); symbolicMode = nullptr; }
+    finish(inputSource);
+    finish(switchApp);
+    inputSource.heldKey = switchApp.heldKey = -1;
+    sendKey = nullptr;
+}
+
+extern "C" int MacSetRemoteShortcuts(Sender send, bool reserveSpace, bool rearm) {
+    if (!send) { stopCapture(); windowNumber = 0; return 0; }
+    NSWindow *window = NSApp.keyWindow;
+    if (!NSApp.active) return -1;
+    if (!window || NSApp.modalWindow || window.attachedSheet) return -2;
+    if ((sendKey || rearm) && windowNumber != window.windowNumber) return -3;
+    if (!sendKey) {
+        sendKey = send;
+        windowNumber = window.windowNumber;
+        remappedFunctionKeys = [NSUserDefaults.standardUserDefaults boolForKey:@"RustDeskRemappedSystemShortcuts"];
+        resignObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:NSWindowDidResignKeyNotification object:window queue:nil
+            usingBlock:^(NSNotification *) { stopCapture(); }];
+        symbolicMode = PushSymbolicHotKeyMode(kHIHotKeyModeAllDisabled);
+        localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:
+            (NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged)
+            handler:^NSEvent *(NSEvent *e) {
+                if (e.window && e.window != NSApp.keyWindow) return e;
+                CGEventRef cg = e.CGEvent;
+                return cg && consume(CGEventGetType(cg), cg) ? nil : e;
+            }];
+        tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+            CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
+            CGEventMaskBit(kCGEventFlagsChanged), onTap, nullptr);
+        if (tap) {
+            source = CFMachPortCreateRunLoopSource(nullptr, tap, 0);
+            if (source) {
+                CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+                CGEventTapEnable(tap, true);
+            } else {
+                CFMachPortInvalidate(tap);
+                CFRelease(tap);
+                tap = nullptr;
+            }
+        }
+    }
+    if (reserveSpace && !spaceHandler) {
+        const EventTypeSpec types[] = {{kEventClassKeyboard, kEventHotKeyPressed},
+                                       {kEventClassKeyboard, kEventHotKeyReleased}};
+        if (InstallEventHandler(GetApplicationEventTarget(), onHotKey, 2, types, nullptr, &spaceHandler) == noErr)
+            RegisterEventHotKey(kVK_Space, controlKey, {hotKeySignature, 1},
+                                GetApplicationEventTarget(), kEventHotKeyExclusive, &spaceHotKey);
+    } else if (!reserveSpace && spaceHandler) {
+        if (spaceHotKey) { UnregisterEventHotKey(spaceHotKey); spaceHotKey = nullptr; }
+        RemoveEventHandler(spaceHandler);
+        spaceHandler = nullptr;
+    }
+    return (tap ? 1 : 0) | (localMonitor ? 2 : 0) | (spaceHotKey ? 4 : 0) |
+           (AXIsProcessTrusted() ? 8 : 0);
 }

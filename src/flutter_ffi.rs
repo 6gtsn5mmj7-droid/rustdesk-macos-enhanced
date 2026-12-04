@@ -625,6 +625,12 @@ pub fn session_handle_flutter_key_event(
 ) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         let keyboard_mode = session.get_keyboard_mode();
+        // A real modifier reaching the remote canvas also recovers registration
+        // if native window activation lagged behind Flutter's focus callback.
+        #[cfg(target_os = "macos")]
+        if down_or_up && matches!(usb_hid, 0xe0 | 0xe3 | 0xe4 | 0xe7) {
+            crate::platform::macos::remote_session::rearm_focused_shortcuts(session_id);
+        }
         session.handle_flutter_key_event(
             session_id,
             &keyboard_mode,
@@ -707,19 +713,6 @@ pub fn session_input_key(
     command: bool,
 ) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        #[cfg(target_os = "macos")]
-        if press && !down && !alt && !ctrl && !shift && !command {
-            use base::message_proto::ControlKey;
-            let key = match name.as_str() {
-                "Control+Space" => Some(ControlKey::Space),
-                "Control+Tab" => Some(ControlKey::Tab),
-                _ => None,
-            };
-            if let Some(key) = key {
-                crate::platform::macos::remote_session::send_control_shortcut(&session, key);
-                return;
-            }
-        }
         // #[cfg(any(target_os = "android", target_os = "ios"))]
         session.input_key(&name, down, press, alt, ctrl, shift, command);
     }
