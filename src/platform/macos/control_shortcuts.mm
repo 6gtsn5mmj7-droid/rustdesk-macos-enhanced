@@ -52,6 +52,7 @@ static bool consume(CGEventType type, CGEventRef event) {
     // Local RustDesk server injection carries enigo::ENIGO_INPUT_EXTRA_VALUE.
     if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == 100) return false;
     if (MacConsumeLeftKey(type,event)) return true;
+    if (type != kCGEventKeyDown && type != kCGEventKeyUp && type != kCGEventFlagsChanged) return false;
     const auto flags = CGEventGetFlags(event);
     if (!(flags & inputSource.flag)) finish(inputSource);
     if (!(flags & switchApp.flag)) finish(switchApp);
@@ -138,16 +139,18 @@ extern "C" int MacSetRemoteShortcuts(Sender send, bool reserveSpace, bool rearm,
             addObserverForName:NSWindowDidResignKeyNotification object:window queue:nil
             usingBlock:^(NSNotification *) { stopCapture(); }];
         symbolicMode = PushSymbolicHotKeyMode(kHIHotKeyModeAllDisabled);
-        localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:
-            (NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged)
+        NSEventMask mask = NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged;
+        if ([NSUserDefaults.standardUserDefaults boolForKey:@"RustDeskForwardLeftModifiers"])
+            mask |= NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown |
+                    NSEventMaskSystemDefined;
+        localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask
             handler:^NSEvent *(NSEvent *e) {
                 if (e.window && e.window != NSApp.keyWindow) return e;
                 CGEventRef cg = e.CGEvent;
                 return cg && consume(CGEventGetType(cg), cg) ? nil : e;
             }];
         tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
-            CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
-            CGEventMaskBit(kCGEventFlagsChanged), onTap, nullptr);
+            mask, onTap, nullptr);
         if (tap) {
             source = CFMachPortCreateRunLoopSource(nullptr, tap, 0);
             if (source) {

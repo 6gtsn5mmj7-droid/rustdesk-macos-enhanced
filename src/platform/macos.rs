@@ -5,6 +5,7 @@
 #[cfg(feature = "flutter")]
 pub(crate) mod remote_session;
 pub(crate) mod better_display;
+pub(crate) mod shortcut_input;
 mod update_temp;
 mod verified_dmg;
 

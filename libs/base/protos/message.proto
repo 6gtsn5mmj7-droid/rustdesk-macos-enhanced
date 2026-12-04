@@ -314,6 +314,9 @@ message KeyEvent {
   }
   repeated ControlKey modifiers = 8;
   KeyboardMode mode = 9;
+  // Explicit modifiers for macOS Map shortcuts only: Ctrl 1, Option 2,
+  // Command 4, Shift 8, Fn 32. Absence uses the ordinary Map receiver.
+  optional uint32 macos_shortcut_modifiers = 10;
 }
 
 message CursorData {

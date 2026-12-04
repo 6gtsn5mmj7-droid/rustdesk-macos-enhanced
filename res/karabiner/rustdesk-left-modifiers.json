@@ -2,7 +2,7 @@
   "title": "RustDesk for macOS",
   "rules": [
     {
-      "description": "RustDesk: Forward left Control, Option and Command to the remote Mac",
+      "description": "RustDesk: Forward Globe and left Control, Option and Command to the remote Mac",
       "manipulators": [
         {
           "type": "basic",
@@ -13,7 +13,8 @@
                 "left_option",
                 "left_command",
                 "left_shift",
-                "caps_lock"
+                "caps_lock",
+                "fn"
               ]
             }
           },
@@ -45,7 +46,8 @@
                 "left_control",
                 "left_command",
                 "left_shift",
-                "caps_lock"
+                "caps_lock",
+                "fn"
               ]
             }
           },
@@ -77,7 +79,8 @@
                 "left_control",
                 "left_option",
                 "left_shift",
-                "caps_lock"
+                "caps_lock",
+                "fn"
               ]
             }
           },
@@ -96,6 +99,35 @@
             {
               "type": "variable_if",
               "name": "rustdesk_remote_left_modifiers",
+              "value": 1
+            }
+          ]
+        },
+        {
+          "type": "basic",
+          "from": {
+            "apple_vendor_top_case_key_code": "keyboard_fn",
+            "modifiers": {
+              "optional": [
+                "any"
+              ]
+            }
+          },
+          "to": [
+            {
+              "key_code": "f20"
+            }
+          ],
+          "conditions": [
+            {
+              "type": "frontmost_application_if",
+              "bundle_identifiers": [
+                "^com\\.carriez\\.rustdesk$"
+              ]
+            },
+            {
+              "type": "variable_if",
+              "name": "rustdesk_remote_globe",
               "value": 1
             }
           ]

@@ -133,6 +133,16 @@ extern "C" fn forward_left_key(
 
 fn left_key_event(code: u16, character: u32, mask: u8, down: bool) -> KeyEvent {
     use rdev::Key;
+    // Older receivers can still use these physical Map edges. Enhanced peers
+    // also receive the modifiers needed when successive edges arrive together.
+    if mask & 16 != 0 {
+        let mut event = KeyEvent::new();
+        event.mode = KeyboardMode::Map.into();
+        event.set_chr(code.into());
+        event.macos_shortcut_modifiers = Some(u32::from(mask & (1 | 2 | 4 | 8 | 32)));
+        event.down = down;
+        return event;
+    }
     let named = match rdev::macos_key_from_code(code) {
         Key::ControlLeft => Some(ControlKey::Control),
         Key::Alt => Some(ControlKey::Alt),
@@ -449,6 +459,24 @@ mod tests {
                         .collect::<Vec<_>>(),
                     expected
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn globe_tap_globe_chords_and_control_arrows_use_mac_positions() {
+        for code in [
+            0xb3, // Standalone Globe action
+            rdev::kVK_Function,
+            rdev::kVK_ANSI_F,
+            rdev::kVK_UpArrow,
+            rdev::kVK_DownArrow,
+        ] {
+            for down in [true, false] {
+                let key = left_key_event(code, 0, 16 | 1, down);
+                assert_eq!(key.mode.enum_value(), Ok(KeyboardMode::Map));
+                assert_eq!(key.macos_shortcut_modifiers, Some(1));
+                assert_eq!((key.chr(), key.down), (u32::from(code), down));
             }
         }
     }

@@ -492,6 +492,8 @@ fn run_window_focus(sp: EmptyExtraFieldService, state: &mut StateWindowFocus) ->
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 enum KeysDown {
+    #[cfg(target_os = "macos")]
+    MacShortcut(u16),
     RdevKey(RawKey),
     EnigoKey(u64),
 }
@@ -1000,6 +1002,10 @@ pub fn release_device_modifiers() {
 #[inline]
 fn release_record_key(record_key: KeysDown) {
     let func = move || match record_key {
+        #[cfg(target_os = "macos")]
+        KeysDown::MacShortcut(code) => {
+            crate::platform::macos::shortcut_input::post(code, false, 0);
+        }
         KeysDown::RdevKey(raw_key) => {
             simulate_(&EventType::KeyRelease(RdevKey::RawKey(raw_key)));
         }
@@ -1731,6 +1737,17 @@ fn map_keyboard_mode(evt: &KeyEvent) {
         return;
     }
 
+    #[cfg(target_os = "macos")]
+    if let Some(modifiers) = evt.macos_shortcut_modifiers {
+        let Some(key_event::Union::Chr(raw)) = evt.union else {
+            return;
+        };
+        let Ok(code) = u16::try_from(raw) else { return };
+        if crate::platform::macos::shortcut_input::post(code, evt.down, modifiers) {
+            record_pressed_key(KeysDown::MacShortcut(code), evt.down);
+        }
+        return;
+    }
     sim_rdev_rawkey_position(evt.chr() as _, evt.down);
 }
 
