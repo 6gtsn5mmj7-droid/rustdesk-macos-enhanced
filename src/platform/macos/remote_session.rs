@@ -8,6 +8,7 @@ use std::{cell::Cell, ffi::c_void};
 extern "C" {
     fn PushSymbolicHotKeyMode(mode: u32) -> *mut c_void;
     fn PopSymbolicHotKeyMode(token: *mut c_void);
+    fn MacSetControlShortcuts(send: Option<extern "C" fn(u16, bool) -> bool>) -> bool;
     fn MacBeginRemoteActivity() -> usize;
     fn MacEndRemoteActivity(token: usize);
 }
@@ -26,28 +27,155 @@ impl Drop for RemoteActivity {
     }
 }
 
-// Carbon's hotkey mode stack is app-scoped, frontmost-only and not thread safe.
+thread_local! {
+    // Carbon and the HID tap both run on the main thread.
+    static OWNER: Cell<Option<(SessionID, *mut c_void)>> = Cell::new(None);
+}
+
+extern "C" fn forward_control_shortcut(code: u16, start_control: bool) -> bool {
+    use crate::{flutter, keyboard::shortcuts};
+
+    let Some((id, _)) = OWNER.with(Cell::get) else {
+        return false;
+    };
+    let Some(session) = flutter::sessions::get_session_by_session_id(&id) else {
+        return false;
+    };
+    // Flush the former owner's modifier even if focus or view-only changed.
+    if code == rdev::kVK_Control {
+        return queue_keys(&session, [control_edge(false)]);
+    }
+    let (key, remote_key) = match code {
+        rdev::kVK_Space => ("space", ControlKey::Space),
+        rdev::kVK_Tab => ("tab", ControlKey::Tab),
+        _ => return false,
+    };
+    if id != flutter::get_cur_session_id() || !can_control_mac(&session) {
+        return false;
+    }
+    if shortcuts::match_normalized(key, &[shortcuts::Modifier::Ctrl], &shortcuts::current())
+        .is_some()
+    {
+        return false;
+    }
+    queue_keys(
+        &session,
+        start_control
+            .then(|| control_edge(true))
+            .into_iter()
+            .chain(std::iter::once(shortcut_press(remote_key))),
+    )
+}
+
+fn can_control_mac(session: &crate::flutter::FlutterSession) -> bool {
+    session.is_default()
+        && session.peer_platform() == "Mac OS"
+        && session
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .is_connected()
+        && *session.server_keyboard_enabled.read().unwrap()
+        && !session.lc.read().unwrap().view_only.v
+}
+
+fn control_edge(down: bool) -> KeyEvent {
+    let mut event = KeyEvent::new();
+    event.set_control_key(ControlKey::Control);
+    event.mode = KeyboardMode::Legacy.into();
+    event.down = down;
+    if down {
+        event.modifiers.push(ControlKey::Control.into());
+    }
+    event
+}
+
+fn shortcut_press(key: ControlKey) -> KeyEvent {
+    let mut event = KeyEvent::new();
+    event.set_control_key(key);
+    event.mode = KeyboardMode::Legacy.into();
+    event.press = true;
+    event.modifiers.push(ControlKey::Control.into());
+    event
+}
+
+fn queue_keys(
+    session: &crate::flutter::FlutterSession,
+    keys: impl IntoIterator<Item = KeyEvent>,
+) -> bool {
+    let sender = session.sender.read().unwrap();
+    let Some(tx) = sender.as_ref() else {
+        return false;
+    };
+    keys.into_iter().all(|event| {
+        let mut msg = Message::new();
+        msg.set_key_event(event);
+        tx.send(crate::client::Data::Message(msg)).is_ok()
+    })
+}
+
+// The keyboard menu has no hardware Control release. Supply both edges so
+// macOS commits the input-source selection and returns to ordinary typing.
+pub fn send_control_shortcut(session: &crate::flutter::FlutterSession, key: ControlKey) -> bool {
+    can_control_mac(session)
+        && queue_keys(
+            session,
+            [control_edge(true), shortcut_press(key), control_edge(false)],
+        )
+}
+
 pub fn set_shortcut_capture(id: SessionID, active: bool) {
     dispatch::Queue::main().exec_async(move || {
-        thread_local! {
-            static OWNER: Cell<Option<(SessionID, *mut c_void)>> = Cell::new(None);
+        if !active {
+            release_capture(id);
+            return;
         }
-        OWNER.with(|owner| match (owner.get(), active) {
-            (Some((_, token)), true) => owner.set(Some((id, token))),
-            (None, true) => {
-                const ALL_DISABLED: u32 = 1;
-                let token = unsafe { PushSymbolicHotKeyMode(ALL_DISABLED) };
-                if !token.is_null() {
-                    owner.set(Some((id, token)));
+        if crate::flutter::sessions::get_session_by_session_id(&id).is_none() {
+            return;
+        }
+        OWNER.with(|owner| unsafe {
+            let token = match owner.get() {
+                Some((previous, token)) => {
+                    if previous != id {
+                        MacSetControlShortcuts(None);
+                    }
+                    token
                 }
+                None => PushSymbolicHotKeyMode(1), // kHIHotKeyModeAllDisabled
+            };
+            owner.set(Some((id, token)));
+            if !MacSetControlShortcuts(Some(forward_control_shortcut)) {
+                hbb_common::throttled_log!(
+                    std::time::Duration::from_secs(30),
+                    warn,
+                    "macOS Control shortcut tap unavailable for focused window"
+                );
             }
-            (Some((current, token)), false) if current == id => {
-                unsafe { PopSymbolicHotKeyMode(token) };
-                owner.set(None);
-            }
-            _ => {}
         });
     });
+}
+
+fn release_capture(id: SessionID) {
+    OWNER.with(|owner| unsafe {
+        if let Some((current, token)) = owner.get() {
+            if id == current {
+                MacSetControlShortcuts(None);
+                owner.set(None);
+                if !token.is_null() {
+                    PopSymbolicHotKeyMode(token);
+                }
+            }
+        }
+    });
+}
+
+// Enqueue the remote key-up before removing the window UUID or closing its transport.
+pub fn close_shortcut_capture(id: SessionID) {
+    if unsafe { hbb_common::libc::pthread_main_np() } != 0 {
+        release_capture(id);
+    } else {
+        dispatch::Queue::main().exec_sync(move || release_capture(id));
+    }
 }
 
 pub fn key_is_down(code: u16) -> bool {
@@ -97,6 +225,46 @@ pub fn lock_chord_releases(swap: bool, down: impl Fn(u16) -> bool) -> Vec<Messag
 mod tests {
     use super::*;
     use base::message_proto::message;
+
+    #[test]
+    fn control_shortcuts_queue_one_complete_remote_press_only_on_a_live_session() {
+        use hbb_common::tokio::sync::mpsc;
+        let session = crate::flutter::FlutterSession::default();
+        session.lc.write().unwrap().get_config().info.platform = "Mac OS".into();
+        *session.server_keyboard_enabled.write().unwrap() = true;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *session.sender.write().unwrap() = Some(tx);
+        assert!(!send_control_shortcut(&session, ControlKey::Space));
+        session
+            .connection_round_state
+            .lock()
+            .unwrap()
+            .set_connected();
+        for key in [ControlKey::Space, ControlKey::Tab] {
+            assert!(send_control_shortcut(&session, key));
+            for (code, down, press) in [
+                (ControlKey::Control, true, false),
+                (key, false, true),
+                (ControlKey::Control, false, false),
+            ] {
+                let crate::client::Data::Message(message) = rx.try_recv().unwrap() else {
+                    panic!("expected input")
+                };
+                let Some(message::Union::KeyEvent(e)) = message.union else {
+                    panic!("expected key")
+                };
+                assert_eq!((e.control_key(), e.down, e.press), (code, down, press));
+                assert_eq!(e.mode.enum_value(), Ok(KeyboardMode::Legacy));
+                assert_eq!(
+                    e.modifiers.contains(&ControlKey::Control.into()),
+                    down || press
+                );
+            }
+        }
+        session.lc.write().unwrap().get_config().view_only.v = true;
+        assert!(!send_control_shortcut(&session, ControlKey::Tab));
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn lock_screen_keys_are_released_before_typing() {

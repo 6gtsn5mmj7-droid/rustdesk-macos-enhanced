@@ -305,7 +305,7 @@ pub fn will_session_close_close_session(session_id: SessionID) -> SyncReturn<boo
 
 pub fn session_close(session_id: SessionID) {
     #[cfg(target_os = "macos")]
-    crate::platform::macos::remote_session::set_shortcut_capture(session_id, false);
+    crate::platform::macos::remote_session::close_shortcut_capture(session_id);
     if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
         crate::keyboard::shortcuts::clear_session_state(&session_id);
         // `release_remote_keys` is not required for mobile platforms in common cases.
@@ -707,6 +707,19 @@ pub fn session_input_key(
     command: bool,
 ) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        #[cfg(target_os = "macos")]
+        if press && !down && !alt && !ctrl && !shift && !command {
+            use base::message_proto::ControlKey;
+            let key = match name.as_str() {
+                "Control+Space" => Some(ControlKey::Space),
+                "Control+Tab" => Some(ControlKey::Tab),
+                _ => None,
+            };
+            if let Some(key) = key {
+                crate::platform::macos::remote_session::send_control_shortcut(&session, key);
+                return;
+            }
+        }
         // #[cfg(any(target_os = "android", target_os = "ios"))]
         session.input_key(&name, down, press, alt, ctrl, shift, command);
     }

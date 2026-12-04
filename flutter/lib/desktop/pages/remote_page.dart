@@ -1037,8 +1037,15 @@ class _RemotePageState extends State<RemotePage>
           _cursorOverImage.value = true;
           _macOSLocalFocusLost = false;
           stateGlobal.getInputSource(force: true);
+          final rearmSystemShortcuts =
+              isInputSourceFlutter && _macOSControlsPeer && _macOSInputActive;
           _syncMacOSKeyboardGrab(
               reassert: !isInputSourceFlutter, allowInactiveLifecycle: true);
+          // Source changes in the toolbar release native capture independently
+          // of this page. Re-arm it without releasing Flutter's held keys.
+          if (rearmSystemShortcuts && _macOSInputActive) {
+            bind.sessionEnterOrLeave(sessionId: sessionId, enter: true);
+          }
         } else if (!_rawKeyFocusNode.hasFocus) {
           _rawKeyFocusNode.requestFocus();
         }

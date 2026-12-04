@@ -23,6 +23,12 @@ fn build_mac() {
             b.flag("-DNO_InputMonitoringAuthStatus=1");
         }
     }
+    #[cfg(feature = "flutter")]
+    {
+        let shortcuts = "src/platform/macos/control_shortcuts.mm";
+        b.file(shortcuts);
+        println!("cargo:rerun-if-changed={}", shortcuts);
+    }
     b.flag("-std=c++17").file(file).compile("macos");
     println!("cargo:rerun-if-changed={}", file);
 }
