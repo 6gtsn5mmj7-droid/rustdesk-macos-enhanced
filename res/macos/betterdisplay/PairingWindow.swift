@@ -2,7 +2,7 @@ import AppKit
 
 struct RecentController: Codable {
     let id: String
-    static let changed = Notification.Name("RustDeskRecentControllerChanged")
+    let connectedAt: Date? // Agent.5 stored only the ID.
     private static var file: URL { directory.appendingPathComponent("recent-controller.json") }
 
     static func load() throws -> Self? {
@@ -11,9 +11,8 @@ struct RecentController: Codable {
     }
 
     static func record(_ value: String) throws {
-        let recent = Self(id: ControllerProfile.validID(value) ? value : "")
+        let recent = Self(id: ControllerProfile.validID(value) ? value : "", connectedAt: Date())
         try JSONEncoder().encode(recent).write(to: file, options: .atomic)
-        DispatchQueue.main.async { NotificationCenter.default.post(name: changed, object: nil) }
     }
 }
 
@@ -42,11 +41,8 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
     private var filteredRows: [ControllerProfile] = []
     private let table = ProfileTable()
     private let search = NSSearchField()
-    private let recentLabel = NSTextField(labelWithString: "")
-    private let recentButton = NSButton()
     private let removeButton = NSButton()
     private let status = NSTextField(wrappingLabelWithString: "")
-    private var recent: RecentController?
 
     init(virtual: [DisplayChoice]?, physical: [DisplayChoice]?) throws {
         self.virtual = virtual ?? []
@@ -60,12 +56,14 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         contentMinSize = NSSize(width: 620, height: 255)
         delegate = self
 
-        recentLabel.isSelectable = true
-        recentLabel.lineBreakMode = .byTruncatingMiddle
-        recentButton.target = self
-        recentButton.action = #selector(openRecent)
-        recentButton.bezelStyle = .rounded
-        let recentBar = NSStackView(views: [recentLabel, NSView(), recentButton])
+        let recentButton = NSPopUpButton(frame: .zero, pullsDown: true)
+        recentButton.addItem(withTitle: "添加最近…")
+        recentButton.setAccessibilityLabel("添加最近…")
+        recentButton.addItem(withTitle: "(最近没有连接)")
+        recentButton.menu?.autoenablesItems = false
+        recentButton.lastItem?.isEnabled = false
+        NotificationCenter.default.addObserver(self, selector: #selector(prepareRecentMenu(_:)),
+                                               name: NSPopUpButton.willPopUpNotification, object: recentButton)
 
         search.placeholderString = "搜索名称、ID 或显示器"
         search.setAccessibilityLabel("搜索主控")
@@ -76,7 +74,7 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         removeButton.bezelStyle = .rounded
         removeButton.target = self
         removeButton.action = #selector(removeRow)
-        let toolbar = NSStackView(views: [search, NSView(), add, removeButton])
+        let toolbar = NSStackView(views: [search, NSView(), recentButton, add, removeButton])
         search.widthAnchor.constraint(equalToConstant: 230).isActive = true
 
         table.usesAlternatingRowBackgroundColors = true
@@ -112,7 +110,7 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         scroll.hasHorizontalScroller = true
         scroll.documentView = table
         status.textColor = .secondaryLabelColor
-        let stack = NSStackView(views: [recentBar, toolbar, scroll, status])
+        let stack = NSStackView(views: [toolbar, scroll, status])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
@@ -127,8 +125,6 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         ] + stack.arrangedSubviews.map { $0.widthAnchor.constraint(equalTo: stack.widthAnchor) })
         contentView = root
         initialFirstResponder = search
-        NotificationCenter.default.addObserver(self, selector: #selector(refreshRecent), name: RecentController.changed, object: nil)
-        refreshRecent()
         refresh()
         center()
     }
@@ -174,7 +170,6 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
             if id != nil { table.scrollRowToVisible(index) }
         } else { table.deselectAll(nil) }
         removeButton.isEnabled = selected != nil
-        updateRecentButton()
     }
 
     override func sendEvent(_ event: NSEvent) {
@@ -208,23 +203,27 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         filteredRows.indices.contains(table.selectedRow) ? filteredRows[table.selectedRow] : nil
     }
 
-    @objc private func refreshRecent() {
+    @objc private func prepareRecentMenu(_ notification: Notification) {
+        guard let button = notification.object as? NSPopUpButton, let item = button.lastItem else { return }
+        item.isEnabled = false
+        item.representedObject = nil
         do {
-            recent = try RecentController.load()
-            if let recent {
-                recentLabel.stringValue = recent.id.isEmpty ? "最近连接的主控未提供可用 ID" : "最近连接的主控：\(recent.id)"
-            } else { recentLabel.stringValue = "尚未收到主控连接记录" }
-        } catch {
-            recent = nil
-            recentLabel.stringValue = "无法读取最近连接的主控"
-        }
-        updateRecentButton()
-    }
-
-    private func updateRecentButton() {
-        let exists = profiles.contains { $0.controller == recent?.id }
-        recentButton.title = exists ? "显示已有设置" : "添加显示器设置"
-        recentButton.isEnabled = recent?.id.isEmpty == false
+            guard let recent = try RecentController.load(), ControllerProfile.validID(recent.id) else {
+                item.title = "(最近没有连接)"
+                return
+            }
+            if let date = recent.connectedAt {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.timeZone = .current
+                formatter.dateFormat = "yyyy-MM-dd HH:mm"
+                item.title = "\(recent.id) (连接于 \(formatter.string(from: date)))"
+            } else { item.title = "\(recent.id) (连接时间未知)" }
+            item.representedObject = recent.id
+            item.target = self
+            item.action = #selector(openRecent(_:))
+            item.isEnabled = true
+        } catch { item.title = "(无法读取最近连接)" }
     }
 
     private func change(_ old: ControllerProfile?, to new: ControllerProfile?) {
@@ -262,20 +261,20 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         refresh(select: selection)
     }
 
-    private func revealOrAdd(id: String) {
+    private func revealOrAdd(id: String, name: String = "") {
         _ = makeFirstResponder(table)
         search.stringValue = ""
         if profiles.contains(where: { $0.controller == id }) { refresh(select: id) }
         else {
-            let row = ControllerProfile(controller: id, virtualTag: virtual.count == 1 ? virtual[0].tag : 0,
+            let row = ControllerProfile(controller: id, name: name, virtualTag: virtual.count == 1 ? virtual[0].tag : 0,
                                         physicalTag: physical.count == 1 ? physical[0].tag : 0)
             change(nil, to: row)
         }
     }
 
-    @objc private func openRecent() {
-        guard let id = recent?.id, !id.isEmpty else { return }
-        revealOrAdd(id: id)
+    @objc private func openRecent(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String else { return }
+        revealOrAdd(id: id, name: "主控 \(id)")
     }
     @objc private func addRow() {
         revealOrAdd(id: "")
