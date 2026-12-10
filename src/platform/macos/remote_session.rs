@@ -4,6 +4,11 @@ use hbb_common::SessionID;
 use rdev::{CGEventSourceStateID, VirtualInput};
 use std::{cell::Cell, sync::Mutex};
 
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {
+    static mut NSApp: *mut std::ffi::c_void;
+}
+
 #[link(name = "Carbon", kind = "framework")]
 extern "C" {
     fn MacSetRemoteShortcuts(
@@ -328,6 +333,10 @@ fn release_capture(id: SessionID) {
 
 // Enqueue the remote key-up before removing the window UUID or closing its transport.
 pub fn close_shortcut_capture(id: SessionID) {
+    // A headless session has no AppKit window and no main event loop to drain a sync dispatch.
+    if unsafe { NSApp.is_null() } {
+        return;
+    }
     if unsafe { hbb_common::libc::pthread_main_np() } != 0 {
         release_capture(id);
     } else {
