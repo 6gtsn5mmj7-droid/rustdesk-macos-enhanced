@@ -94,6 +94,18 @@ final class Agent {
         let bytes = data.prefix(count)
         if !client.active {
             client.initial.append(contentsOf: bytes)
+            if client.initial.first == 0 {
+                guard client.initial.count >= 2 else { return }
+                let length = Int(client.initial[1])
+                guard length <= 128, client.initial.count <= length + 2 else { remove(client); return }
+                guard client.initial.count == length + 2 else { return }
+                if inConsoleSession() {
+                    let id = String(bytes: client.initial.dropFirst(2), encoding: .utf8) ?? ""
+                    do { try RecentController.record(id) } catch { logFailure(error) }
+                }
+                remove(client)
+                return
+            }
             guard let length = client.initial.first, length > 0, length <= 64,
                   client.initial.count <= Int(length) + 1 else { remove(client); return }
             guard client.initial.count == Int(length) + 1 else { return }

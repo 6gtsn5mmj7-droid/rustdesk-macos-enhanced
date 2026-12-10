@@ -2214,6 +2214,10 @@ impl Connection {
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
         self.send(msg_out).await;
+        #[cfg(target_os = "macos")]
+        if conn_type == 0 && sub_service {
+            crate::platform::better_display::report_controller(&self.lr.my_id).await;
+        }
         self.update_scoped_login_options().await;
         if let Some((dir, show_hidden)) = self.file_transfer.clone() {
             self.keyboard = false;

@@ -14,27 +14,32 @@ struct ControllerProfile: Codable, Equatable {
     var virtualTag = 0
     var physicalTag = 0
 
-    var title: String {
-        if controller.isEmpty { return name.isEmpty ? "新主控" : name }
-        return name.isEmpty ? controller : "\(name)（\(controller)）"
+    static func validID(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 128 &&
+            value.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.union(.controlCharacters)) == nil
     }
 
-    func validate() throws {
-        guard !controller.isEmpty, controller.utf8.count <= 64,
-              controller.utf8.allSatisfy({ (48...57).contains($0) }),
-              virtualTag > 0, physicalTag > 0, virtualTag != physicalTag
-        else { throw DisplayError("请填写数字 RustDesk ID，并选择不同的虚拟屏和物理屏。") }
+    var complete: Bool { !controller.isEmpty && virtualTag > 0 && physicalTag > 0 }
+
+    func validate(draft: Bool) throws {
+        guard (controller.isEmpty && draft) || Self.validID(controller) else {
+            throw DisplayError("RustDesk ID 不能包含空白或控制字符，最长为 128 字节。")
+        }
+        guard virtualTag >= 0, physicalTag >= 0, virtualTag == 0 || virtualTag != physicalTag,
+              draft != complete else { throw DisplayError("请选择不同的虚拟屏和物理屏。") }
     }
+
 }
 
 struct Settings: Codable {
     var profiles: [ControllerProfile] = []
+    var drafts: [ControllerProfile] = []
     var enabled = true
     var disconnectPhysical = true
 
     init() {}
 
-    private enum CodingKeys: String, CodingKey { case profiles, enabled, disconnectPhysical }
+    private enum CodingKeys: String, CodingKey { case profiles, drafts, enabled, disconnectPhysical }
     private enum LegacyKeys: String, CodingKey { case controller, virtualTag, physicalTag }
 
     init(from decoder: Decoder) throws {
@@ -49,18 +54,21 @@ struct Settings: Codable {
                                               virtualTag: legacy.decode(Int.self, forKey: .virtualTag),
                                               physicalTag: legacy.decode(Int.self, forKey: .physicalTag))]
         }
+        drafts = try values.decodeIfPresent([ControllerProfile].self, forKey: .drafts) ?? []
         try validate()
     }
 
     private func validate() throws {
         var ids = Set<String>()
-        for (index, profile) in profiles.enumerated() {
-            do { try profile.validate() }
-            catch { throw DisplayError("第\(index + 1)台主控：\(error)") }
-            guard ids.insert(profile.controller).inserted else {
-                throw DisplayError("第\(index + 1)台主控的 RustDesk ID 已存在。")
+        for (items, draft) in [(profiles, false), (drafts, true)] {
+            for profile in items {
+                try profile.validate(draft: draft)
+                guard ids.insert(profile.controller).inserted else {
+                    throw DisplayError(profile.controller.isEmpty ? "已有一条待填写 ID 的设置。" : "这个 RustDesk ID 已有设置。")
+                }
             }
         }
+
     }
 
     static func load() throws -> Settings? {
@@ -78,12 +86,13 @@ struct Settings: Codable {
     static func savePairing(controller: String, virtualTag: Int, physicalTag: Int, name: String?) throws {
         try update { previous in
             var settings = previous ?? Settings()
+            let draft = settings.drafts.firstIndex { $0.controller == controller }.map { settings.drafts.remove(at: $0) }
             if let index = settings.profiles.firstIndex(where: { $0.controller == controller }) {
                 settings.profiles[index].virtualTag = virtualTag
                 settings.profiles[index].physicalTag = physicalTag
                 if let name { settings.profiles[index].name = name }
             } else {
-                settings.profiles.append(ControllerProfile(controller: controller, name: name ?? "",
+                settings.profiles.append(ControllerProfile(controller: controller, name: name ?? draft?.name ?? "",
                                                           virtualTag: virtualTag, physicalTag: physicalTag))
             }
             return settings

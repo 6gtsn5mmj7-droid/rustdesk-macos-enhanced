@@ -1,0 +1,341 @@
+import AppKit
+
+struct RecentController: Codable {
+    let id: String
+    static let changed = Notification.Name("RustDeskRecentControllerChanged")
+    private static var file: URL { directory.appendingPathComponent("recent-controller.json") }
+
+    static func load() throws -> Self? {
+        do { return try JSONDecoder().decode(Self.self, from: Data(contentsOf: file)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+    }
+
+    static func record(_ value: String) throws {
+        let recent = Self(id: ControllerProfile.validID(value) ? value : "")
+        try JSONEncoder().encode(recent).write(to: file, options: .atomic)
+        DispatchQueue.main.async { NotificationCenter.default.post(name: changed, object: nil) }
+    }
+}
+
+private enum Column: String, CaseIterable {
+    case name = "主控名称", controller = "RustDesk ID", virtual = "专用虚拟屏", physical = "物理屏"
+    var isScreen: Bool { self == .virtual || self == .physical }
+}
+
+// Standard cell-based table editing normally takes a second click on the selected row.
+private final class ProfileTable: NSTableView {
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let col = column(at: point), row = row(at: point)
+        if row >= 0, col >= 0, tableColumns[col].dataCell is NSTextFieldCell {
+            guard window?.makeFirstResponder(self) == true else { return }
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            editColumn(col, row: row, with: nil, select: true)
+        } else { super.mouseDown(with: event) }
+    }
+}
+
+final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTableViewDataSource, NSSearchFieldDelegate {
+    private let virtual: [DisplayChoice]
+    private let physical: [DisplayChoice]
+    private var profiles: [ControllerProfile]
+    private var filteredRows: [ControllerProfile] = []
+    private let table = ProfileTable()
+    private let search = NSSearchField()
+    private let recentLabel = NSTextField(labelWithString: "")
+    private let recentButton = NSButton()
+    private let removeButton = NSButton()
+    private let status = NSTextField(wrappingLabelWithString: "")
+    private var recent: RecentController?
+
+    init(virtual: [DisplayChoice]?, physical: [DisplayChoice]?) throws {
+        self.virtual = virtual ?? []
+        self.physical = physical ?? []
+        let settings = try Settings.forEditing() ?? Settings()
+        profiles = settings.profiles + settings.drafts
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 810, height: 355),
+                   styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        title = "配对与显示器设置"
+        isReleasedWhenClosed = false
+        contentMinSize = NSSize(width: 620, height: 255)
+        delegate = self
+
+        recentLabel.isSelectable = true
+        recentLabel.lineBreakMode = .byTruncatingMiddle
+        recentButton.target = self
+        recentButton.action = #selector(openRecent)
+        recentButton.bezelStyle = .rounded
+        let recentBar = NSStackView(views: [recentLabel, NSView(), recentButton])
+
+        search.placeholderString = "搜索名称、ID 或显示器"
+        search.setAccessibilityLabel("搜索主控")
+        search.delegate = self
+        search.sendsSearchStringImmediately = true
+        let add = NSButton(title: "添加", target: self, action: #selector(addRow))
+        removeButton.title = "移除"
+        removeButton.bezelStyle = .rounded
+        removeButton.target = self
+        removeButton.action = #selector(removeRow)
+        let toolbar = NSStackView(views: [search, NSView(), add, removeButton])
+        search.widthAnchor.constraint(equalToConstant: 230).isActive = true
+
+        table.usesAlternatingRowBackgroundColors = true
+        table.allowsColumnReordering = false
+        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        table.rowHeight = 27
+        table.setAccessibilityLabel("主控显示设置")
+        for kind in Column.allCases {
+            let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(kind.rawValue))
+            col.title = kind.rawValue
+            col.minWidth = 105
+            col.width = kind.isScreen ? 205 : 165
+            col.isEditable = true
+            if kind.isScreen {
+                let cell = NSPopUpButtonCell(textCell: "", pullsDown: false)
+                cell.controlSize = .small
+                col.dataCell = cell
+            } else {
+                let cell = NSTextFieldCell(textCell: "")
+                cell.font = .systemFont(ofSize: NSFont.systemFontSize)
+                cell.isEditable = true
+                cell.lineBreakMode = .byTruncatingTail
+                col.dataCell = cell
+            }
+            col.sortDescriptorPrototype = NSSortDescriptor(key: kind.rawValue, ascending: true)
+            table.addTableColumn(col)
+        }
+        table.dataSource = self
+        table.delegate = self
+        let scroll = NSScrollView()
+        scroll.borderType = .bezelBorder
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.documentView = table
+        status.textColor = .secondaryLabelColor
+        let stack = NSStackView(views: [recentBar, toolbar, scroll, status])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        let root = NSView()
+        root.addSubview(stack)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+        ] + stack.arrangedSubviews.map { $0.widthAnchor.constraint(equalTo: stack.widthAnchor) })
+        contentView = root
+        initialFirstResponder = search
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshRecent), name: RecentController.changed, object: nil)
+        refreshRecent()
+        refresh()
+        center()
+    }
+
+    private func screens(_ kind: Column) -> [DisplayChoice] { kind == .virtual ? virtual : physical }
+
+    private func choices(_ profile: ControllerProfile, _ kind: Column) -> [DisplayChoice] {
+        let tag = kind == .virtual ? profile.virtualTag : profile.physicalTag
+        var values = [DisplayChoice(tag: 0, name: "请选择")] + screens(kind)
+        if tag != 0 && !values.contains(where: { $0.tag == tag }) {
+            values.append(DisplayChoice(tag: tag, name: "当前不可用"))
+        }
+        return values
+    }
+
+    private func text(_ row: ControllerProfile, _ kind: Column) -> String {
+        switch kind {
+        case .name: return row.name
+        case .controller: return row.controller
+        case .virtual, .physical:
+            let tag = kind == .virtual ? row.virtualTag : row.physicalTag
+            guard tag != 0 else { return "请选择" }
+            return "\(screens(kind).first { $0.tag == tag }?.name ?? "当前不可用")（#\(tag)）"
+        }
+    }
+
+    private func refresh(select id: String? = nil) {
+        let selectedID = id ?? selected?.controller
+        let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        filteredRows = profiles.filter { row in
+            query.isEmpty || Column.allCases.contains { text(row, $0).localizedCaseInsensitiveContains(query) }
+        }
+        if let sort = table.sortDescriptors.first, let key = sort.key, let kind = Column(rawValue: key) {
+            filteredRows.sort { a, b in
+                let order = text(a, kind).localizedStandardCompare(text(b, kind))
+                if order == .orderedSame { return a.controller < b.controller }
+                return sort.ascending ? order == .orderedAscending : order == .orderedDescending
+            }
+        }
+        table.reloadData()
+        if let index = filteredRows.firstIndex(where: { $0.controller == selectedID }) {
+            table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            if id != nil { table.scrollRowToVisible(index) }
+        } else { table.deselectAll(nil) }
+        removeButton.isEnabled = selected != nil
+        updateRecentButton()
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        // NSWindow ends field editing before dispatching mouseDown to the table. Capture the
+        // clicked profile before that commit can move rows under the pointer.
+        guard event.type == .leftMouseDown, table.editedRow >= 0 else { super.sendEvent(event); return }
+        let point = table.convert(event.locationInWindow, from: nil)
+        let col = table.column(at: point), row = table.row(at: point)
+        guard table.visibleRect.contains(point), col >= 0, filteredRows.indices.contains(row) else {
+            super.sendEvent(event)
+            return
+        }
+        let target = filteredRows[row].controller
+        let editedTarget = row == table.editedRow
+        if editedTarget && col == table.editedColumn { super.sendEvent(event); return }
+        guard makeFirstResponder(table) else { return }
+        guard let index = filteredRows.firstIndex(where: { $0.controller == target }) ??
+                (editedTarget && table.selectedRow >= 0 ? table.selectedRow : nil) else { return }
+        if table.row(at: table.convert(event.locationInWindow, from: nil)) == index { super.sendEvent(event); return }
+        table.scrollRowToVisible(index)
+        let cell = table.frameOfCell(atColumn: col, row: index)
+        let location = table.convert(NSPoint(x: cell.midX, y: cell.midY), to: nil)
+        if let relocated = NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: event.modifierFlags,
+                                               timestamp: event.timestamp, windowNumber: windowNumber, context: nil,
+                                               eventNumber: event.eventNumber, clickCount: event.clickCount, pressure: event.pressure) {
+            super.sendEvent(relocated)
+        }
+    }
+
+    private var selected: ControllerProfile? {
+        filteredRows.indices.contains(table.selectedRow) ? filteredRows[table.selectedRow] : nil
+    }
+
+    @objc private func refreshRecent() {
+        do {
+            recent = try RecentController.load()
+            if let recent {
+                recentLabel.stringValue = recent.id.isEmpty ? "最近连接的主控未提供可用 ID" : "最近连接的主控：\(recent.id)"
+            } else { recentLabel.stringValue = "尚未收到主控连接记录" }
+        } catch {
+            recent = nil
+            recentLabel.stringValue = "无法读取最近连接的主控"
+        }
+        updateRecentButton()
+    }
+
+    private func updateRecentButton() {
+        let exists = profiles.contains { $0.controller == recent?.id }
+        recentButton.title = exists ? "显示已有设置" : "添加显示器设置"
+        recentButton.isEnabled = recent?.id.isEmpty == false
+    }
+
+    private func change(_ old: ControllerProfile?, to new: ControllerProfile?) {
+        var selection = old?.controller
+        do {
+            try Settings.update { previous in
+                var settings = previous ?? Settings()
+                if let old {
+                    let group = old.complete ? \Settings.profiles : \Settings.drafts
+                    guard let i = settings[keyPath: group].firstIndex(of: old) else {
+                        throw DisplayError("这条设置已在其他位置修改，请在最新记录上重试。")
+                    }
+                    if let new, new.complete == old.complete {
+                        settings[keyPath: group][i] = new
+                        return settings
+                    }
+                    settings[keyPath: group].remove(at: i)
+                }
+                if let new {
+                    if new.complete { settings.profiles.append(new) } else { settings.drafts.append(new) }
+                }
+                return settings
+            }
+            selection = new?.controller
+            status.textColor = .secondaryLabelColor
+            status.stringValue = new?.complete == false ? "已保存，可继续填写 ID 或选择显示器。" : ""
+        } catch {
+            status.textColor = .systemRed
+            status.stringValue = String(describing: error)
+        }
+        do {
+            let settings = try Settings.forEditing() ?? Settings()
+            profiles = settings.profiles + settings.drafts
+        } catch { status.textColor = .systemRed; status.stringValue = String(describing: error) }
+        refresh(select: selection)
+    }
+
+    private func revealOrAdd(id: String) {
+        _ = makeFirstResponder(table)
+        search.stringValue = ""
+        if profiles.contains(where: { $0.controller == id }) { refresh(select: id) }
+        else {
+            let row = ControllerProfile(controller: id, virtualTag: virtual.count == 1 ? virtual[0].tag : 0,
+                                        physicalTag: physical.count == 1 ? physical[0].tag : 0)
+            change(nil, to: row)
+        }
+    }
+
+    @objc private func openRecent() {
+        guard let id = recent?.id, !id.isEmpty else { return }
+        revealOrAdd(id: id)
+    }
+    @objc private func addRow() {
+        revealOrAdd(id: "")
+        if let row = filteredRows.firstIndex(where: { $0.controller.isEmpty }) {
+            table.editColumn(1, row: row, with: nil, select: true)
+        }
+    }
+    @objc private func removeRow() {
+        _ = makeFirstResponder(table)
+        if let selected { change(selected, to: nil) }
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { filteredRows.count }
+    func tableViewSelectionDidChange(_ notification: Notification) { removeButton.isEnabled = selected != nil }
+    func controlTextDidChange(_ notification: Notification) {
+        if notification.object as? NSSearchField === search { refresh() }
+    }
+    func windowShouldClose(_ sender: NSWindow) -> Bool { makeFirstResponder(nil) }
+    func windowDidResignKey(_ notification: Notification) {
+        if table.editedRow >= 0 { _ = makeFirstResponder(table) }
+    }
+
+    func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
+        _ = makeFirstResponder(table)
+        refresh()
+    }
+
+    func tableView(_ tableView: NSTableView, dataCellFor tableColumn: NSTableColumn?, row: Int) -> NSCell? {
+        guard let col = tableColumn, let kind = Column(rawValue: col.identifier.rawValue),
+              kind.isScreen, filteredRows.indices.contains(row) else { return tableColumn?.dataCell as? NSCell }
+        let cell = col.dataCell as! NSPopUpButtonCell
+        cell.removeAllItems()
+        for choice in choices(filteredRows[row], kind) {
+            cell.addItem(withTitle: choice.tag == 0 ? choice.name : "\(choice.name)（#\(choice.tag)）")
+        }
+        return cell
+    }
+
+    func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? {
+        guard filteredRows.indices.contains(row), let col = tableColumn, let kind = Column(rawValue: col.identifier.rawValue) else { return nil }
+        let profile = filteredRows[row]
+        if kind.isScreen {
+            let tag = kind == .virtual ? profile.virtualTag : profile.physicalTag
+            return choices(profile, kind).firstIndex { $0.tag == tag } ?? 0
+        }
+        return text(profile, kind)
+    }
+
+    func tableView(_ tableView: NSTableView, setObjectValue value: Any?, for tableColumn: NSTableColumn?, row: Int) {
+        guard filteredRows.indices.contains(row), let col = tableColumn, let kind = Column(rawValue: col.identifier.rawValue) else { return }
+        let old = filteredRows[row]
+        var new = old
+        switch kind {
+        case .name: new.name = (value as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        case .controller: new.controller = (value as? String ?? "").replacingOccurrences(of: " ", with: "")
+        case .virtual, .physical:
+            let options = choices(old, kind)
+            guard let i = value as? Int, options.indices.contains(i) else { return }
+            if kind == .virtual { new.virtualTag = options[i].tag } else { new.physicalTag = options[i].tag }
+        }
+        if old != new { change(old, to: new) }
+    }
+}

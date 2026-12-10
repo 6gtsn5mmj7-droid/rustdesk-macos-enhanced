@@ -6,6 +6,28 @@ use hbb_common::tokio::{
     time::{timeout, Duration},
 };
 
+// A zero prefix reports an authorized desktop login without requesting a display lease.
+// Older agents reject the prefix. Losing the optional notification cannot block a login.
+pub(crate) async fn report_controller(id: &str) {
+    let send = async {
+        let Some(home) = hbb_common::tokio::task::spawn_blocking(super::get_active_user_home)
+            .await
+            .ok()
+            .flatten()
+        else {
+            return Ok(());
+        };
+        let mut socket = UnixStream::connect(home.join(".rustdesk-betterdisplay/control.sock")).await?;
+        let bytes = id.as_bytes();
+        let bytes = if bytes.len() <= 128 { bytes } else { &[] };
+        let mut frame = Vec::with_capacity(2 + bytes.len());
+        frame.extend_from_slice(&[0, bytes.len() as u8]);
+        frame.extend_from_slice(bytes);
+        socket.write_all(&frame).await
+    };
+    let _ = timeout(Duration::from_millis(100), send).await;
+}
+
 pub(crate) struct Lease {
     socket: UnixStream,
     display_id: u32,
