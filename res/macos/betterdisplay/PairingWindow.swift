@@ -23,6 +23,14 @@ private enum Column: String, CaseIterable {
 
 // Standard cell-based table editing normally takes a second click on the selected row.
 private final class ProfileTable: NSTableView {
+    override func frameOfCell(atColumn column: Int, row: Int) -> NSRect {
+        let frame = super.frameOfCell(atColumn: column, row: row)
+        guard tableColumns.indices.contains(column),
+              let cell = tableColumns[column].dataCell as? NSTextFieldCell else { return frame }
+        let height = min(frame.height, cell.cellSize.height)
+        return NSRect(x: frame.minX, y: frame.midY - height / 2, width: frame.width, height: height)
+    }
+
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         let col = column(at: point), row = row(at: point)

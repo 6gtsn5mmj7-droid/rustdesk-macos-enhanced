@@ -7,7 +7,7 @@
     <key>CFBundleName</key>
     <string>RustDesk Display Agent</string>
     <key>CFBundleVersion</key>
-    <string>6</string>
+    <string>7</string>
     <key>LSUIElement</key>
     <true/>
 </dict>
