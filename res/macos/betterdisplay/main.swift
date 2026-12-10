@@ -98,10 +98,12 @@ final class Agent {
                   client.initial.count <= Int(length) + 1 else { remove(client); return }
             guard client.initial.count == Int(length) + 1 else { return }
             do {
+                let controller = String(decoding: client.initial.dropFirst(), as: UTF8.self)
                 guard inConsoleSession(), let settings = try Settings.load(), settings.enabled,
-                      String(decoding: client.initial.dropFirst(), as: UTF8.self) == settings.controller
+                      let profile = settings.profiles.first(where: { $0.controller == controller })
                 else { remove(client); return }
-                let id = try displays.acquire(settings)
+                let id = try displays.acquire(DisplayLayout(virtualTag: profile.virtualTag, physicalTag: profile.physicalTag,
+                                                           disconnectPhysical: settings.disconnectPhysical))
                 client.active = true
                 client.deadline = now() + 36
                 var reply = id.bigEndian
@@ -172,12 +174,12 @@ do {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                            attributes: [.posixPermissions: 0o700])
     if args.first == "--configure" {
-        guard args.count == 4, let v = Int(args[2]), let p = Int(args[3])
-        else { throw DisplayError("Expected --configure CONTROLLER_ID VIRTUAL_TAG PHYSICAL_TAG") }
+        guard (4...5).contains(args.count), let v = Int(args[2]), let p = Int(args[3])
+        else { throw DisplayError("Expected --configure CONTROLLER_ID VIRTUAL_TAG PHYSICAL_TAG [NAME]") }
         guard try bd(["get", "-type=VirtualScreen"] + select(v, definition: true) + ["-identifier=tagID"], until: now()+2) == String(v),
               try physicalDisplays(until: now()+2).contains(where: { $0.tag == p })
         else { throw DisplayError("Check the virtual definition and connected physical display tag IDs") }
-        try Settings.savePairing(controller: args[1], virtualTag: v, physicalTag: p)
+        try Settings.savePairing(controller: args[1], virtualTag: v, physicalTag: p, name: args.count == 5 ? args[4] : nil)
     } else if args.isEmpty {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)

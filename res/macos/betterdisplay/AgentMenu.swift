@@ -65,8 +65,8 @@ final class AgentMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let settings = try? Settings.load()
         enable.state = settings?.enabled == true ? .on : .off
         disconnect.state = settings?.disconnectPhysical == true ? .on : .off
-        enable.isEnabled = settings != nil
-        disconnect.isEnabled = settings != nil
+        enable.isEnabled = settings?.profiles.isEmpty == false
+        disconnect.isEnabled = enable.isEnabled
         configure.isEnabled = !loadingChoices
     }
 
@@ -116,44 +116,65 @@ final class AgentMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 private final class PairingWindow: NSWindow {
-    private let controllerID: NSTextField
-    private let virtualScreen: NSPopUpButton
-    private let physicalScreen: NSPopUpButton
+    private let originalProfiles: [ControllerProfile]
+    private var profiles: [ControllerProfile]
+    private var selected: Int?
+    private let profilePicker = NSPopUpButton()
+    private let deleteButton = NSButton()
+    private let controllerID = NSTextField()
+    private let controllerName = NSTextField()
+    private let virtualScreen = NSPopUpButton()
+    private let physicalScreen = NSPopUpButton()
     private let message = NSTextField(wrappingLabelWithString: "新设置在下次建立显示联动时生效。")
 
-    private static func picker(_ choices: [DisplayChoice]?, selected: Int?, label: String) -> NSPopUpButton {
-        let popup = NSPopUpButton()
+    private static func populate(_ popup: NSPopUpButton, choices: [DisplayChoice]?, label: String) {
         popup.setAccessibilityLabel(label)
         popup.addItem(withTitle: "请选择")
         for choice in choices ?? [] {
             popup.addItem(withTitle: "\(choice.name)（#\(choice.tag)）")
             popup.lastItem?.tag = choice.tag
         }
-        if let selected {
-            if popup.menu?.item(withTag: selected) == nil {
-                popup.addItem(withTitle: "已配置的显示器（#\(selected)，当前不可用）")
-                popup.lastItem?.tag = selected
-            }
-            popup.selectItem(withTag: selected)
+        popup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    }
+
+    private func selectTag(_ tag: Int, in popup: NSPopUpButton) {
+        if popup.menu?.item(withTag: tag) == nil {
+            popup.addItem(withTitle: "已配置的显示器（#\(tag)，当前不可用）")
+            popup.lastItem?.tag = tag
         }
-        return popup
+        popup.selectItem(withTag: tag)
     }
 
     init(virtual: [DisplayChoice]?, physical: [DisplayChoice]?) throws {
-        let saved = try Settings.forEditing()
+        originalProfiles = try Settings.forEditing()?.profiles ?? []
+        profiles = originalProfiles
         let idLabel = "主控 RustDesk ID"
         let virtualLabel = "专用虚拟屏"
         let physicalLabel = "物理屏"
-        controllerID = NSTextField(string: saved?.controller ?? "")
+        let nameLabel = "主控名称"
         controllerID.setAccessibilityLabel(idLabel)
-        virtualScreen = Self.picker(virtual, selected: saved?.virtualTag, label: virtualLabel)
-        physicalScreen = Self.picker(physical, selected: saved?.physicalTag, label: physicalLabel)
+        controllerName.setAccessibilityLabel(nameLabel)
+        controllerName.placeholderString = "选填"
+        Self.populate(virtualScreen, choices: virtual, label: virtualLabel)
+        Self.populate(physicalScreen, choices: physical, label: physicalLabel)
 
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 450, height: 220),
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 500, height: 300),
                    styleMask: [.titled, .closable], backing: .buffered, defer: false)
         isReleasedWhenClosed = false
         title = "配对与显示器设置"
+        profilePicker.setAccessibilityLabel("已配对主控")
+        profilePicker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        profilePicker.target = self
+        profilePicker.action = #selector(switchProfile)
+        let add = NSButton(title: "添加", target: self, action: #selector(addProfile))
+        deleteButton.title = "移除"
+        deleteButton.bezelStyle = .rounded
+        deleteButton.target = self
+        deleteButton.action = #selector(deleteProfile)
+        let controls = NSStackView(views: [profilePicker, add, deleteButton])
         let grid = NSGridView(views: [
+            [NSTextField(labelWithString: "主控列表"), controls],
+            [NSTextField(labelWithString: nameLabel), controllerName],
             [NSTextField(labelWithString: idLabel), controllerID],
             [NSTextField(labelWithString: virtualLabel), virtualScreen],
             [NSTextField(labelWithString: physicalLabel), physicalScreen],
@@ -187,14 +208,71 @@ private final class PairingWindow: NSWindow {
             message.widthAnchor.constraint(equalTo: form.widthAnchor),
         ])
         contentView = root
-        initialFirstResponder = controllerID
+        initialFirstResponder = profiles.isEmpty ? add : controllerID
+        showProfile(at: profiles.indices.first)
         center()
     }
 
+    private func captureFields() {
+        guard let selected else { return }
+        profiles[selected] = ControllerProfile(
+            controller: controllerID.stringValue.replacingOccurrences(of: " ", with: ""),
+            name: controllerName.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            virtualTag: virtualScreen.selectedTag(), physicalTag: physicalScreen.selectedTag())
+    }
+
+    private func showProfile(at index: Int?) {
+        selected = index
+        profilePicker.removeAllItems()
+        for (offset, profile) in profiles.enumerated() {
+            profilePicker.addItem(withTitle: "\(offset + 1). \(profile.title)")
+        }
+        if let index { profilePicker.selectItem(at: index) }
+        let profile = index.map { profiles[$0] } ?? ControllerProfile()
+        controllerID.stringValue = profile.controller
+        controllerName.stringValue = profile.name
+        selectTag(profile.virtualTag, in: virtualScreen)
+        selectTag(profile.physicalTag, in: physicalScreen)
+        for control: NSControl in [controllerID, controllerName, virtualScreen, physicalScreen, profilePicker, deleteButton] {
+            control.isEnabled = index != nil
+        }
+    }
+
+    @objc private func switchProfile() {
+        let next = profilePicker.indexOfSelectedItem
+        guard profiles.indices.contains(next) else { return }
+        captureFields()
+        showProfile(at: next)
+    }
+
+    @objc private func addProfile() {
+        captureFields()
+        if let blank = profiles.firstIndex(of: ControllerProfile()) {
+            showProfile(at: blank)
+        } else {
+            profiles.append(ControllerProfile())
+            showProfile(at: profiles.count - 1)
+        }
+        makeFirstResponder(controllerName)
+    }
+
+    @objc private func deleteProfile() {
+        guard let selected else { return }
+        profiles.remove(at: selected)
+        showProfile(at: profiles.isEmpty ? nil : min(selected, profiles.count - 1))
+    }
+
     @objc private func saveSettings() {
+        captureFields()
         do {
-            try Settings.savePairing(controller: controllerID.stringValue.replacingOccurrences(of: " ", with: ""),
-                                     virtualTag: virtualScreen.selectedTag(), physicalTag: physicalScreen.selectedTag())
+            try Settings.update { previous in
+                var settings = previous ?? Settings()
+                guard settings.profiles == originalProfiles else {
+                    throw DisplayError("主控列表已在其他位置修改。请重新打开设置后再编辑。")
+                }
+                settings.profiles = profiles
+                return settings
+            }
             close()
         } catch {
             message.textColor = .systemRed

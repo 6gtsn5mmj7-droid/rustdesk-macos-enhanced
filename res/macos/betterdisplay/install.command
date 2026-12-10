@@ -27,7 +27,7 @@ if [[ $# -gt 0 ]]; then
     controller="${1:-}"
     virtual_tag="${2:-}"
     physical_tag="${3:-}"
-    if [[ -z "$controller" ]]; then read -r -p "MacBook Pro RustDesk ID: " controller; fi
+    if [[ -z "$controller" ]]; then read -r -p "Controller RustDesk ID: " controller; fi
     if [[ -z "$virtual_tag" ]]; then
         "$bd" get -type=VirtualScreen -objectType=virtualScreen -identifiers
         read -r -p "Virtual screen definition tagID: " virtual_tag
@@ -36,7 +36,7 @@ if [[ $# -gt 0 ]]; then
         "$bd" get -type=Display -objectType=display -identifiers
         read -r -p "Physical display tagID to disconnect during control: " physical_tag
     fi
-    "$agent_bin" --configure "${controller// /}" "$virtual_tag" "$physical_tag"
+    "$agent_bin" --configure "${controller// /}" "$virtual_tag" "$physical_tag" "${@:4}"
 fi
 label=org.rustdesk.enhanced.betterdisplay
 domain="gui/$(id -u)"
@@ -55,7 +55,12 @@ plutil -insert KeepAlive -bool true "$tmp"
 plutil -insert StandardErrorPath -string "$data_dir/agent.log" "$tmp"
 plutil -lint "$tmp"
 mv "$tmp" "$plist"
-launchctl bootstrap "$domain" "$plist"
+# bootout can return before launchd releases the old registration.
+for ((i=0; i<20; ++i)); do
+    if bootstrap_error=$(launchctl bootstrap "$domain" "$plist" 2>&1); then break; fi
+    if (( i == 19 )); then echo "$bootstrap_error" >&2; exit 1; fi
+    sleep 0.2
+done
 for ((i=0; i<50; ++i)); do
     if [[ -S "$data_dir/control.sock" ]] && launchctl print "$domain/$label" | grep -q 'state = running'; then
         echo "BetterDisplay agent ready. Open the display icon in the menu bar to configure it."; exit 0

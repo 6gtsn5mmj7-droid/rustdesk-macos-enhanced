@@ -8,32 +8,59 @@ struct DisplayError: Error, CustomStringConvertible {
     init(_ message: String) { description = message }
 }
 
-struct Settings: Codable, Equatable {
-    let controller: String
-    let virtualTag: Int
-    let physicalTag: Int
-    var enabled: Bool
-    var disconnectPhysical: Bool
+struct ControllerProfile: Codable, Equatable {
+    var controller = ""
+    var name = ""
+    var virtualTag = 0
+    var physicalTag = 0
 
-    init(controller: String, virtualTag: Int, physicalTag: Int, enabled: Bool = true, disconnectPhysical: Bool = true) throws {
+    var title: String {
+        if controller.isEmpty { return name.isEmpty ? "新主控" : name }
+        return name.isEmpty ? controller : "\(name)（\(controller)）"
+    }
+
+    func validate() throws {
         guard !controller.isEmpty, controller.utf8.count <= 64,
               controller.utf8.allSatisfy({ (48...57).contains($0) }),
               virtualTag > 0, physicalTag > 0, virtualTag != physicalTag
         else { throw DisplayError("请填写数字 RustDesk ID，并选择不同的虚拟屏和物理屏。") }
-        self.controller = controller
-        self.virtualTag = virtualTag
-        self.physicalTag = physicalTag
-        self.enabled = enabled
-        self.disconnectPhysical = disconnectPhysical
     }
+}
+
+struct Settings: Codable {
+    var profiles: [ControllerProfile] = []
+    var enabled = true
+    var disconnectPhysical = true
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey { case profiles, enabled, disconnectPhysical }
+    private enum LegacyKeys: String, CodingKey { case controller, virtualTag, physicalTag }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        try self.init(controller: values.decode(String.self, forKey: .controller),
-                      virtualTag: values.decode(Int.self, forKey: .virtualTag),
-                      physicalTag: values.decode(Int.self, forKey: .physicalTag),
-                      enabled: values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true,
-                      disconnectPhysical: values.decodeIfPresent(Bool.self, forKey: .disconnectPhysical) ?? true)
+        enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        disconnectPhysical = try values.decodeIfPresent(Bool.self, forKey: .disconnectPhysical) ?? true
+        if values.contains(.profiles) {
+            profiles = try values.decode([ControllerProfile].self, forKey: .profiles)
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+            profiles = [try ControllerProfile(controller: legacy.decode(String.self, forKey: .controller),
+                                              virtualTag: legacy.decode(Int.self, forKey: .virtualTag),
+                                              physicalTag: legacy.decode(Int.self, forKey: .physicalTag))]
+        }
+        try validate()
+    }
+
+    private func validate() throws {
+        var ids = Set<String>()
+        for (index, profile) in profiles.enumerated() {
+            do { try profile.validate() }
+            catch { throw DisplayError("第\(index + 1)台主控：\(error)") }
+            guard ids.insert(profile.controller).inserted else {
+                throw DisplayError("第\(index + 1)台主控的 RustDesk ID 已存在。")
+            }
+        }
     }
 
     static func load() throws -> Settings? {
@@ -48,10 +75,18 @@ struct Settings: Codable, Equatable {
         catch is DisplayError { return nil }
     }
 
-    static func savePairing(controller: String, virtualTag: Int, physicalTag: Int) throws {
+    static func savePairing(controller: String, virtualTag: Int, physicalTag: Int, name: String?) throws {
         try update { previous in
-            try Settings(controller: controller, virtualTag: virtualTag, physicalTag: physicalTag,
-                         enabled: previous?.enabled ?? true, disconnectPhysical: previous?.disconnectPhysical ?? true)
+            var settings = previous ?? Settings()
+            if let index = settings.profiles.firstIndex(where: { $0.controller == controller }) {
+                settings.profiles[index].virtualTag = virtualTag
+                settings.profiles[index].physicalTag = physicalTag
+                if let name { settings.profiles[index].name = name }
+            } else {
+                settings.profiles.append(ControllerProfile(controller: controller, name: name ?? "",
+                                                          virtualTag: virtualTag, physicalTag: physicalTag))
+            }
+            return settings
         }
     }
 
@@ -62,6 +97,7 @@ struct Settings: Codable, Equatable {
         defer { close(fd) }
         guard flock(fd, LOCK_EX) == 0 else { throw DisplayError("无法锁定显示助手配置。") }
         let updated = try change(forEditing())
+        try updated.validate()
         try JSONEncoder().encode(updated).write(to: settingsFile, options: .atomic)
     }
 }
@@ -185,9 +221,15 @@ func movePointerIfNeeded(to id: CGDirectDisplayID, physical: [Physical]) {
     }
 }
 
+struct DisplayLayout: Equatable {
+    let virtualTag: Int
+    let physicalTag: Int
+    let disconnectPhysical: Bool
+}
+
 final class Displays {
     let journal: URL
-    private var current: (id: CGDirectDisplayID, settings: Settings)?
+    private var current: (id: CGDirectDisplayID, settings: DisplayLayout)?
     private var pointerRestoredTo: CGDirectDisplayID?
     var pending: Bool { FileManager.default.fileExists(atPath: journal.path) }
     var lostVirtualDisplay: Bool { current.map { CGDisplayIsOnline($0.id) <= 0 } ?? false }
@@ -203,7 +245,7 @@ final class Displays {
         try file.close()
     }
 
-    func acquire(_ settings: Settings) throws -> CGDirectDisplayID {
+    func acquire(_ settings: DisplayLayout) throws -> CGDirectDisplayID {
         if let current {
             guard current.settings == settings else { throw DisplayError("Display settings changed during the current lease") }
             let id = current.id
