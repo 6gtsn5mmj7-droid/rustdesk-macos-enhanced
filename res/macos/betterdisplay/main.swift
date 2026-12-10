@@ -1,5 +1,5 @@
 // One launchd-managed process owns all display mutations and all connection leases.
-import Foundation
+import AppKit
 import Darwin
 
 let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".rustdesk-betterdisplay")
@@ -97,10 +97,11 @@ final class Agent {
             guard let length = client.initial.first, length > 0, length <= 64,
                   client.initial.count <= Int(length) + 1 else { remove(client); return }
             guard client.initial.count == Int(length) + 1 else { return }
-            guard String(decoding: client.initial.dropFirst(), as: UTF8.self) == displays.settings.controller,
-                  inConsoleSession() else { remove(client); return }
             do {
-                let id = try displays.acquire()
+                guard inConsoleSession(), let settings = try Settings.load(), settings.enabled,
+                      String(decoding: client.initial.dropFirst(), as: UTF8.self) == settings.controller
+                else { remove(client); return }
+                let id = try displays.acquire(settings)
                 client.active = true
                 client.deadline = now() + 36
                 var reply = id.bigEndian
@@ -168,20 +169,24 @@ do {
     umask(0o077)
     guard getuid() != 0 else { throw DisplayError("Run in the logged-in user's account") }
     let args = Array(CommandLine.arguments.dropFirst())
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                           attributes: [.posixPermissions: 0o700])
     if args.first == "--configure" {
-        guard args.count == 4, !args[1].isEmpty, args[1].utf8.count <= 64,
-              args[1].utf8.allSatisfy({ (48...57).contains($0) }),
-              let v = Int(args[2]), let p = Int(args[3]), v > 0, p > 0, p != v
+        guard args.count == 4, let v = Int(args[2]), let p = Int(args[3])
         else { throw DisplayError("Expected --configure CONTROLLER_ID VIRTUAL_TAG PHYSICAL_TAG") }
         guard try bd(["get", "-type=VirtualScreen"] + select(v, definition: true) + ["-identifier=tagID"], until: now()+2) == String(v),
               try physicalDisplays(until: now()+2).contains(where: { $0.tag == p })
         else { throw DisplayError("Check the virtual definition and connected physical display tag IDs") }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                               attributes: [.posixPermissions: 0o700])
-        try JSONEncoder().encode(Settings(controller: args[1], virtualTag: v, physicalTag: p))
-            .write(to: settingsFile, options: .atomic)
+        try Settings.savePairing(controller: args[1], virtualTag: v, physicalTag: p)
     } else if args.isEmpty {
-        let settings = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: settingsFile))
-        try Agent(Displays(settings, directory: directory)).run()
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let menu = AgentMenu()
+        app.delegate = menu
+        DispatchQueue.global(qos: .userInitiated).async {
+            do { try Agent(Displays(directory: directory)).run() }
+            catch { logFailure(error); exit(1) }
+        }
+        withExtendedLifetime(menu) { app.run() }
     } else { throw DisplayError("Unknown agent argument") }
 } catch { logFailure(error); exit(1) }

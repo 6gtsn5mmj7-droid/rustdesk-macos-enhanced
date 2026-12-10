@@ -13,18 +13,17 @@ cleanup() {
     if [[ -n "${tmp:-}" ]]; then rm -f "$tmp"; fi
 }
 trap cleanup EXIT
-if [[ ! -x "$agent_bin" && -f "$here/Displays.swift" && -f "$here/main.swift" ]]; then
+if [[ ! -x "$agent_bin" && -x "$here/build-agent.sh" ]]; then
     build_tmp="$(mktemp -d)"
     agent_bin="$build_tmp/display-agent"
-    xcrun swiftc -O "$here/Displays.swift" "$here/main.swift" -o "$agent_bin"
-    codesign -fs - "$agent_bin"
+    "$here/build-agent.sh" "$agent_bin"
 fi
 if [[ ! -x "$agent_bin" ]]; then echo "Place this installer beside rustdesk-display-agent or the extracted enhanced RustDesk.app."; exit 1; fi
 if [[ "$(id -u)" == 0 ]]; then echo "Run this installer as the logged-in user."; exit 1; fi
 bd=/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay
 data_dir="$HOME/.rustdesk-betterdisplay"
 if [[ -e "$data_dir/recovery.json" ]]; then echo "Finish active display recovery before reinstalling."; exit 1; fi
-if [[ $# -gt 0 || ! -s "$data_dir/settings.json" ]]; then
+if [[ $# -gt 0 ]]; then
     controller="${1:-}"
     virtual_tag="${2:-}"
     physical_tag="${3:-}"
@@ -43,6 +42,7 @@ label=org.rustdesk.enhanced.betterdisplay
 domain="gui/$(id -u)"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 if launchctl print "$domain/$label" >/dev/null 2>&1; then launchctl bootout "$domain/$label"; fi
+mkdir -p "$data_dir"
 install -m 700 "$agent_bin" "$data_dir/display-agent"
 mkdir -p "$HOME/Library/LaunchAgents"
 tmp="$(mktemp "$HOME/Library/LaunchAgents/BetterDisplay.XXXXXX")"
@@ -58,7 +58,7 @@ mv "$tmp" "$plist"
 launchctl bootstrap "$domain" "$plist"
 for ((i=0; i<50; ++i)); do
     if [[ -S "$data_dir/control.sock" ]] && launchctl print "$domain/$label" | grep -q 'state = running'; then
-        echo "BetterDisplay agent ready."; exit 0
+        echo "BetterDisplay agent ready. Open the display icon in the menu bar to configure it."; exit 0
     fi
     sleep 0.1
 done

@@ -8,10 +8,62 @@ struct DisplayError: Error, CustomStringConvertible {
     init(_ message: String) { description = message }
 }
 
-struct Settings: Codable {
+struct Settings: Codable, Equatable {
     let controller: String
     let virtualTag: Int
     let physicalTag: Int
+    var enabled: Bool
+    var disconnectPhysical: Bool
+
+    init(controller: String, virtualTag: Int, physicalTag: Int, enabled: Bool = true, disconnectPhysical: Bool = true) throws {
+        guard !controller.isEmpty, controller.utf8.count <= 64,
+              controller.utf8.allSatisfy({ (48...57).contains($0) }),
+              virtualTag > 0, physicalTag > 0, virtualTag != physicalTag
+        else { throw DisplayError("请填写数字 RustDesk ID，并选择不同的虚拟屏和物理屏。") }
+        self.controller = controller
+        self.virtualTag = virtualTag
+        self.physicalTag = physicalTag
+        self.enabled = enabled
+        self.disconnectPhysical = disconnectPhysical
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(controller: values.decode(String.self, forKey: .controller),
+                      virtualTag: values.decode(Int.self, forKey: .virtualTag),
+                      physicalTag: values.decode(Int.self, forKey: .physicalTag),
+                      enabled: values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true,
+                      disconnectPhysical: values.decodeIfPresent(Bool.self, forKey: .disconnectPhysical) ?? true)
+    }
+
+    static func load() throws -> Settings? {
+        do { return try JSONDecoder().decode(Settings.self, from: Data(contentsOf: settingsFile)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+    }
+
+    // A deliberate reconfiguration can repair malformed data. Keep filesystem errors visible.
+    static func forEditing() throws -> Settings? {
+        do { return try load() }
+        catch is DecodingError { return nil }
+        catch is DisplayError { return nil }
+    }
+
+    static func savePairing(controller: String, virtualTag: Int, physicalTag: Int) throws {
+        try update { previous in
+            try Settings(controller: controller, virtualTag: virtualTag, physicalTag: physicalTag,
+                         enabled: previous?.enabled ?? true, disconnectPhysical: previous?.disconnectPhysical ?? true)
+        }
+    }
+
+    static func update(_ change: (Settings?) throws -> Settings) throws {
+        // The CLI and the menu both merge fields. Atomic replacement alone can lose a concurrent edit.
+        let fd = open(directory.path, O_RDONLY)
+        guard fd >= 0 else { throw DisplayError("无法打开显示助手配置目录。") }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw DisplayError("无法锁定显示助手配置。") }
+        let updated = try change(forEditing())
+        try JSONEncoder().encode(updated).write(to: settingsFile, options: .atomic)
+    }
 }
 
 struct Physical: Codable {
@@ -134,15 +186,13 @@ func movePointerIfNeeded(to id: CGDirectDisplayID, physical: [Physical]) {
 }
 
 final class Displays {
-    let settings: Settings
     let journal: URL
-    var current: CGDirectDisplayID?
+    private var current: (id: CGDirectDisplayID, settings: Settings)?
     private var pointerRestoredTo: CGDirectDisplayID?
     var pending: Bool { FileManager.default.fileExists(atPath: journal.path) }
-    var lostVirtualDisplay: Bool { current.map { CGDisplayIsOnline($0) <= 0 } ?? false }
+    var lostVirtualDisplay: Bool { current.map { CGDisplayIsOnline($0.id) <= 0 } ?? false }
 
-    init(_ settings: Settings, directory: URL) {
-        self.settings = settings
+    init(directory: URL) {
         journal = directory.appendingPathComponent("recovery.json")
     }
 
@@ -153,8 +203,10 @@ final class Displays {
         try file.close()
     }
 
-    func acquire() throws -> CGDirectDisplayID {
-        if let id = current {
+    func acquire(_ settings: Settings) throws -> CGDirectDisplayID {
+        if let current {
+            guard current.settings == settings else { throw DisplayError("Display settings changed during the current lease") }
+            let id = current.id
             guard CGDisplayIsActive(id) > 0, CGMainDisplayID() == id
             else { throw DisplayError("The linked display was manually disconnected or changed") }
             return id
@@ -200,12 +252,14 @@ final class Displays {
         guard CGMainDisplayID() == id, CGDisplayIsActive(id) > 0,
               let physicalID = managed.activeID, physicalID != id
         else { throw DisplayError("Cannot verify virtual primary and physical fallback") }
-        recovery.reconnect = managed
-        try save(recovery)
-        try managed.setConnected(false, until: end)
-        guard CGDisplayIsActive(id) > 0, CGMainDisplayID() == id
-        else { throw DisplayError("Physical display did not disconnect with virtual primary active") }
-        current = id
+        if settings.disconnectPhysical {
+            recovery.reconnect = managed
+            try save(recovery)
+            try managed.setConnected(false, until: end)
+            guard CGDisplayIsActive(id) > 0, CGMainDisplayID() == id
+            else { throw DisplayError("Physical display did not disconnect with virtual primary active") }
+        }
+        current = (id, settings)
         return id
     }
 
