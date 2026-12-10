@@ -106,7 +106,9 @@ final class Agent {
                 remove(client)
                 return
             }
-            guard let length = client.initial.first, length > 0, length <= 64,
+            guard let header = client.initial.first else { remove(client); return }
+            let length = header & 0x7f
+            guard length > 0, length <= 64,
                   client.initial.count <= Int(length) + 1 else { remove(client); return }
             guard client.initial.count == Int(length) + 1 else { return }
             do {
@@ -115,7 +117,8 @@ final class Agent {
                       let profile = settings.profiles.first(where: { $0.controller == controller })
                 else { remove(client); return }
                 let id = try displays.acquire(DisplayLayout(virtualTag: profile.virtualTag, physicalTag: profile.physicalTag,
-                                                           disconnectPhysical: settings.disconnectPhysical))
+                                                           disconnectPhysical: settings.disconnectPhysical,
+                                                           resolution: header & 0x80 == 0 ? "1728x1080" : nil))
                 client.active = true
                 client.deadline = now() + 36
                 var reply = id.bigEndian

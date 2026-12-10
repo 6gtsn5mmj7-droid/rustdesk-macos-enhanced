@@ -33,28 +33,42 @@ pub(crate) struct Lease {
     display_id: u32,
 }
 
+// Apple mobile clients use the receiver's pairing and the virtual screen's own mode.
+// The high bit distinguishes these leases on the local socket. Agent.7 rejects them.
+fn lease_header(login: &LoginRequest, keyboard: bool) -> Option<u8> {
+    if !keyboard || login.option.disable_keyboard.enum_value() == Ok(BoolOption::Yes) {
+        return None;
+    }
+    // A federated ID includes its server suffix. Never silently grant another server's ID.
+    let peer = login.my_id.as_bytes();
+    if peer.is_empty() || peer.len() > 64 || !peer.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let len = peer.len() as u8;
+    // whoami 1.6 formats its iOS fallback as "Unknown: iOS".
+    if ["iOS", "iPadOS", "Unknown: iOS"]
+        .iter()
+        .any(|platform| login.my_platform.eq_ignore_ascii_case(platform))
+    {
+        Some(0x80 | len)
+    } else if login.my_platform == "Mac OS" && login.request_better_display {
+        Some(len)
+    } else {
+        None
+    }
+}
+
 impl Lease {
-    pub(crate) async fn acquire(login: &LoginRequest, keyboard: bool) -> Option<Self> {
-        if !login.request_better_display
-            || !keyboard
-            || login.option.disable_keyboard.enum_value() == Ok(BoolOption::Yes)
-            || login.my_platform != "Mac OS"
-        {
-            return None;
-        }
-        // A federated ID includes its server suffix. Never silently grant another server's ID.
-        let peer = login.my_id.as_bytes();
-        if peer.is_empty() || peer.len() > 64 || !peer.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
+    async fn acquire(login: &LoginRequest, keyboard: bool) -> Option<Self> {
+        let header = lease_header(login, keyboard)?;
         let home = hbb_common::tokio::task::spawn_blocking(super::get_active_user_home)
             .await
             .ok()??;
         let path = home.join(".rustdesk-betterdisplay/control.sock");
         let acquire = async {
             let mut socket = UnixStream::connect(path).await.ok()?;
-            socket.write_u8(peer.len() as u8).await.ok()?;
-            socket.write_all(peer).await.ok()?;
+            socket.write_u8(header).await.ok()?;
+            socket.write_all(login.my_id.as_bytes()).await.ok()?;
             let display_id = socket.read_u32().await.ok()?;
             (display_id != 0).then_some(Self { socket, display_id })
         };
@@ -128,6 +142,26 @@ mod tests {
     use super::*;
 
     use hbb_common::tokio;
+
+    #[test]
+    fn standard_ios_control_uses_paired_mode_and_respects_view_only() {
+        let mut login = LoginRequest {
+            my_id: "123456789".into(),
+            my_platform: "Unknown: iOS".into(),
+            ..Default::default()
+        };
+        assert_eq!(lease_header(&login, true), Some(0x89));
+        login.my_platform = "iOS".into();
+        assert_eq!(lease_header(&login, true), Some(0x89));
+        assert_eq!(lease_header(&login, false), None);
+        login.option.mut_or_insert_default().disable_keyboard = BoolOption::Yes.into();
+        assert_eq!(lease_header(&login, true), None);
+        login.option.clear();
+        login.my_platform = "Mac OS".into();
+        assert_eq!(lease_header(&login, true), None);
+        login.request_better_display = true;
+        assert_eq!(lease_header(&login, true), Some(9));
+    }
 
     #[tokio::test]
     async fn display_lease_follows_current_id_and_releases_on_permission_loss() {

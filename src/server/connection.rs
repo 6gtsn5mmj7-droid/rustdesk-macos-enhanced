@@ -2281,7 +2281,7 @@ impl Connection<'_> {
                     .await
                 }
                 #[cfg(target_os = "macos")]
-                None if self.lr.request_better_display => {
+                None if conn_type == 0 => {
                     let enabled = self.peer_keyboard_enabled();
                     crate::platform::better_display::initial_displays(
                         &self.lr,

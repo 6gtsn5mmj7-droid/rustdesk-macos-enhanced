@@ -234,6 +234,7 @@ struct DisplayLayout: Equatable {
     let virtualTag: Int
     let physicalTag: Int
     let disconnectPhysical: Bool
+    let resolution: String?
 }
 
 final class Displays {
@@ -293,11 +294,13 @@ final class Displays {
             usleep(100_000)
         } while now() < end
         guard let id = target, original.activeID != id else { throw DisplayError("Virtual desktop did not appear") }
-        if try bd(["get"] + display + ["-resolution"], until: end) != "1728x1080" {
-            _ = try bd(["set"] + display + ["-resolution=1728x1080"], until: end)
+        if let resolution = settings.resolution {
+            if try bd(["get"] + display + ["-resolution"], until: end) != resolution {
+                _ = try bd(["set"] + display + ["-resolution=\(resolution)"], until: end)
+            }
+            guard try bd(["get"] + display + ["-resolution"], until: end) == resolution
+            else { throw DisplayError("Virtual desktop did not accept \(resolution)") }
         }
-        guard try bd(["get"] + display + ["-resolution"], until: end) == "1728x1080"
-        else { throw DisplayError("Virtual desktop did not accept 1728x1080") }
         if CGMainDisplayID() != id { _ = try bd(["set"] + display + ["-main=on"], until: end) }
         while CGMainDisplayID() != id && now() < end { usleep(40_000) }
         guard CGMainDisplayID() == id, CGDisplayIsActive(id) > 0,
