@@ -126,6 +126,11 @@ final class Agent {
         signal(SIGTERM) { _ in stopping = 1 }
         while stopping == 0 {
             autoreleasepool {
+                if hasLease && displays.lostVirtualDisplay {
+                    // A manual virtual disconnect must also give the local user their monitor back.
+                    clients = clients.filter { !$0.value.active }
+                    retryAt = 0
+                }
                 for client in Array(clients.values) where now() >= client.deadline || (client.active && !inConsoleSession()) {
                     remove(client)
                 }

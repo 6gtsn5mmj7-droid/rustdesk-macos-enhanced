@@ -18,18 +18,45 @@ struct Physical: Codable {
     let tag: Int
     let uuid: String
 
+    var selector: [String] { ["-type=Display", "-objectType=display", "-UUID=\(uuid)"] }
+
+    func setConnected(_ connected: Bool, until end: Double) throws {
+        let value = connected ? "on" : "off"
+        _ = try bd(["set"] + selector + ["-connected=\(value)"], until: end)
+        repeat {
+            if (activeID != nil) == connected,
+               (try? bd(["get"] + selector + ["-connected"], until: end)) == value { return }
+            usleep(80_000)
+        } while now() < end
+        throw DisplayError("Physical display did not report connected=\(value) in time")
+    }
+
     var activeID: CGDirectDisplayID? {
         guard UUID(uuidString: uuid) != nil, let value = CFUUIDCreateFromString(nil, uuid as CFString) else { return nil }
         // ColorSync requires a WindowServer connection even in a CLI/LaunchAgent process.
         guard CGMainDisplayID() != 0 else { return nil }
         let id = CGDisplayGetDisplayIDFromUUID(value)
-        return id != 0 && CGDisplayIsActive(id) != 0 ? id : nil
+        return id != 0 && CGDisplayIsActive(id) > 0 ? id : nil
     }
 }
 
 struct Recovery: Codable {
     let virtualTag: Int
     let physical: [Physical] // The original physical primary (or configured fallback) comes first.
+    var reconnect: Physical? // Absent in older journals and until a disconnect is about to be issued.
+    var onlyPhysicalDevice: Bool?
+}
+
+// WindowServer creates this "unkn"/"virt" framebuffer when the last real output disappears.
+// A sole synthetic framebuffer and a missing physical record distinguish this from normal retries.
+private func hasOnlyHeadlessFramebuffer(until end: Double) -> Bool {
+    let id = CGMainDisplayID()
+    var count: UInt32 = 0
+    guard CGGetOnlineDisplayList(0, nil, &count) == .success, count == 1,
+          CGDisplayVendorNumber(id) == 0x756e6b6e, CGDisplayModelNumber(id) == 0x76697274,
+          let records = try? identifiers(["-type=Display", "-objectType=display"], until: end)
+    else { return false }
+    return records.count == 1 && records[0]["displayID"] as? String == String(id)
 }
 
 func now() -> Double {
@@ -112,15 +139,23 @@ final class Displays {
     var current: CGDirectDisplayID?
     private var pointerRestoredTo: CGDirectDisplayID?
     var pending: Bool { FileManager.default.fileExists(atPath: journal.path) }
+    var lostVirtualDisplay: Bool { current.map { CGDisplayIsOnline($0) <= 0 } ?? false }
 
     init(_ settings: Settings, directory: URL) {
         self.settings = settings
         journal = directory.appendingPathComponent("recovery.json")
     }
 
+    private func save(_ recovery: Recovery) throws {
+        try JSONEncoder().encode(recovery).write(to: journal, options: .atomic)
+        let file = try FileHandle(forWritingTo: journal)
+        try file.synchronize()
+        try file.close()
+    }
+
     func acquire() throws -> CGDirectDisplayID {
         if let id = current {
-            guard CGDisplayIsActive(id) != 0, CGMainDisplayID() == id
+            guard CGDisplayIsActive(id) > 0, CGMainDisplayID() == id
             else { throw DisplayError("The linked display was manually disconnected or changed") }
             return id
         }
@@ -130,16 +165,16 @@ final class Displays {
         guard try bd(["get", "-type=VirtualScreen"] + virtual + ["-identifier=tagID"], until: end) == String(settings.virtualTag)
         else { throw DisplayError("Configured virtual screen definition is unavailable") }
         let screens = try physicalDisplays(until: end)
-        guard let original = screens.first(where: { $0.activeID == CGMainDisplayID() }) ??
-                screens.first(where: { $0.tag == settings.physicalTag })
-        else { throw DisplayError("No physical recovery display is available") }
+        guard let managed = screens.first(where: { $0.tag == settings.physicalTag }),
+              try bd(["get"] + managed.selector + ["-connected"], until: end) == "on"
+        else { throw DisplayError("Configured physical display is already offline or unavailable") }
+        let original = screens.first(where: { $0.activeID == CGMainDisplayID() }) ?? managed
         pointerRestoredTo = nil
-        let recovery = Recovery(virtualTag: settings.virtualTag,
+        var recovery = Recovery(virtualTag: settings.virtualTag,
                                 physical: [original] + screens.filter { $0.tag != original.tag })
-        try JSONEncoder().encode(recovery).write(to: journal, options: .atomic)
-        let file = try FileHandle(forWritingTo: journal)
-        try file.synchronize()
-        try file.close()
+        recovery.onlyPhysicalDevice = (try? bd(["get", "-type=Display", "-objectType=display", "-identifier=tagID"],
+                                               until: end)) == String(managed.tag)
+        try save(recovery)
 
         if try bd(["get"] + virtual + ["-connected"], until: end) != "on" {
             _ = try bd(["set"] + virtual + ["-connected=on"], until: end)
@@ -148,7 +183,7 @@ final class Displays {
         var target: UInt32?
         repeat {
             if let text = try? bd(["get"] + display + ["-identifier=displayID"], until: end),
-               let id = UInt32(text), id != 0, CGDisplayIsActive(id) != 0 {
+               let id = UInt32(text), id != 0, CGDisplayIsActive(id) > 0 {
                 target = id
                 break
             }
@@ -162,8 +197,14 @@ final class Displays {
         else { throw DisplayError("Virtual desktop did not accept 1728x1080") }
         if CGMainDisplayID() != id { _ = try bd(["set"] + display + ["-main=on"], until: end) }
         while CGMainDisplayID() != id && now() < end { usleep(40_000) }
-        guard CGMainDisplayID() == id, original.activeID != nil
+        guard CGMainDisplayID() == id, CGDisplayIsActive(id) > 0,
+              let physicalID = managed.activeID, physicalID != id
         else { throw DisplayError("Cannot verify virtual primary and physical fallback") }
+        recovery.reconnect = managed
+        try save(recovery)
+        try managed.setConnected(false, until: end)
+        guard CGDisplayIsActive(id) > 0, CGMainDisplayID() == id
+        else { throw DisplayError("Physical display did not disconnect with virtual primary active") }
         current = id
         return id
     }
@@ -174,6 +215,21 @@ final class Displays {
         guard pending else { return }
         let saved = try JSONDecoder().decode(Recovery.self, from: Data(contentsOf: journal))
         let end = now() + 4
+        if let managed = saved.reconnect {
+            // A timed-out set may still be in flight. Send an explicit on before retiring the journal.
+            do {
+                try managed.setConnected(true, until: end)
+            } catch {
+                if let fallback = saved.physical.compactMap({ $0.activeID }).first {
+                    _ = makePrimary(fallback)
+                } else if saved.onlyPhysicalDevice == true && hasOnlyHeadlessFramebuffer(until: now() + 1.6) {
+                    // BetterDisplay drops even the offline UUID in this state. Its documented
+                    // reconnect-all action can recover an unlisted port. Verify the UUID on retry.
+                    _ = try bd(["perform", "-connectAllDisplays"], until: now() + 1.6)
+                }
+                throw error
+            }
+        }
         var physical = saved.physical.first { $0.activeID != nil }
         if physical == nil { physical = try physicalDisplays(until: end).first }
         guard let screen = physical, let id = screen.activeID else { throw DisplayError("Waiting for a physical display") }

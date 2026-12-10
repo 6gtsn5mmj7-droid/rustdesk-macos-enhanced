@@ -4,6 +4,7 @@ set -euo pipefail
 umask 077
 here="$(cd "$(dirname "$0")" && pwd -P)"
 agent_bin="$here/../Helpers/rustdesk-display-agent"
+if [[ ! -x "$agent_bin" ]]; then agent_bin="$here/rustdesk-display-agent"; fi
 if [[ ! -x "$agent_bin" ]]; then agent_bin="$here/RustDesk.app/Contents/Helpers/rustdesk-display-agent"; fi
 build_tmp=""
 tmp=""
@@ -18,24 +19,26 @@ if [[ ! -x "$agent_bin" && -f "$here/Displays.swift" && -f "$here/main.swift" ]]
     xcrun swiftc -O "$here/Displays.swift" "$here/main.swift" -o "$agent_bin"
     codesign -fs - "$agent_bin"
 fi
-if [[ ! -x "$agent_bin" ]]; then echo "Place this installer beside the extracted Enhanced.6 RustDesk.app."; exit 1; fi
+if [[ ! -x "$agent_bin" ]]; then echo "Place this installer beside rustdesk-display-agent or the extracted enhanced RustDesk.app."; exit 1; fi
 if [[ "$(id -u)" == 0 ]]; then echo "Run this installer as the logged-in user."; exit 1; fi
 bd=/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay
-controller="${1:-}"
-virtual_tag="${2:-}"
-physical_tag="${3:-}"
-if [[ -z "$controller" ]]; then read -r -p "MacBook Pro RustDesk ID: " controller; fi
-if [[ -z "$virtual_tag" ]]; then
-    "$bd" get -type=VirtualScreen -objectType=virtualScreen -identifiers
-    read -r -p "Virtual screen definition tagID: " virtual_tag
-fi
-if [[ -z "$physical_tag" ]]; then
-    "$bd" get -type=Display -objectType=display -identifiers
-    read -r -p "Physical fallback display tagID: " physical_tag
-fi
 data_dir="$HOME/.rustdesk-betterdisplay"
 if [[ -e "$data_dir/recovery.json" ]]; then echo "Finish active display recovery before reinstalling."; exit 1; fi
-"$agent_bin" --configure "${controller// /}" "$virtual_tag" "$physical_tag"
+if [[ $# -gt 0 || ! -s "$data_dir/settings.json" ]]; then
+    controller="${1:-}"
+    virtual_tag="${2:-}"
+    physical_tag="${3:-}"
+    if [[ -z "$controller" ]]; then read -r -p "MacBook Pro RustDesk ID: " controller; fi
+    if [[ -z "$virtual_tag" ]]; then
+        "$bd" get -type=VirtualScreen -objectType=virtualScreen -identifiers
+        read -r -p "Virtual screen definition tagID: " virtual_tag
+    fi
+    if [[ -z "$physical_tag" ]]; then
+        "$bd" get -type=Display -objectType=display -identifiers
+        read -r -p "Physical display tagID to disconnect during control: " physical_tag
+    fi
+    "$agent_bin" --configure "${controller// /}" "$virtual_tag" "$physical_tag"
+fi
 label=org.rustdesk.enhanced.betterdisplay
 domain="gui/$(id -u)"
 plist="$HOME/Library/LaunchAgents/$label.plist"
