@@ -107,14 +107,18 @@ final class Agent {
                 return
             }
             guard let header = client.initial.first else { remove(client); return }
-            let length = header & 0x7f
+            let checkAutoSwitch = header == 0xff
+            let prefix = checkAutoSwitch ? 2 : 1
+            guard client.initial.count >= prefix else { return }
+            let length = checkAutoSwitch ? client.initial[1] : header & 0x7f
             guard length > 0, length <= 64,
-                  client.initial.count <= Int(length) + 1 else { remove(client); return }
-            guard client.initial.count == Int(length) + 1 else { return }
+                  client.initial.count <= Int(length) + prefix else { remove(client); return }
+            guard client.initial.count == Int(length) + prefix else { return }
             do {
-                let controller = String(decoding: client.initial.dropFirst(), as: UTF8.self)
+                let controller = String(decoding: client.initial.dropFirst(prefix), as: UTF8.self)
                 guard inConsoleSession(), let settings = try Settings.load(), settings.enabled,
-                      let profile = settings.profiles.first(where: { $0.controller == controller })
+                      let profile = settings.profiles.first(where: { $0.controller == controller }),
+                      !checkAutoSwitch || profile.autoSwitch == true
                 else { remove(client); return }
                 let id = try displays.acquire(DisplayLayout(virtualTag: profile.virtualTag, physicalTag: profile.physicalTag,
                                                            disconnectPhysical: settings.disconnectPhysical,

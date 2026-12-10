@@ -18,6 +18,7 @@ struct RecentController: Codable {
 
 private enum Column: String, CaseIterable {
     case name = "主控名称", controller = "RustDesk ID", virtual = "专用虚拟屏", physical = "物理屏"
+    case autoSwitch = "兼容客户端"
     var isScreen: Bool { self == .virtual || self == .physical }
 }
 
@@ -100,6 +101,13 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
                 let cell = NSPopUpButtonCell(textCell: "", pullsDown: false)
                 cell.controlSize = .small
                 col.dataCell = cell
+            } else if kind == .autoSwitch {
+                let cell = NSButtonCell(textCell: "自动切屏")
+                cell.setButtonType(.switch)
+                cell.controlSize = .small
+                col.dataCell = cell
+                col.headerToolTip = "为无法请求显示联动的客户端启用。该主控登录可控桌面时自动使用配对虚拟屏。"
+                col.width = 105
             } else {
                 let cell = NSTextFieldCell(textCell: "")
                 cell.font = .systemFont(ofSize: NSFont.systemFontSize)
@@ -152,6 +160,7 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         switch kind {
         case .name: return row.name
         case .controller: return row.controller
+        case .autoSwitch: return row.autoSwitch == true ? "自动切屏" : ""
         case .virtual, .physical:
             let tag = kind == .virtual ? row.virtualTag : row.physicalTag
             guard tag != 0 else { return "请选择" }
@@ -324,6 +333,7 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
     func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? {
         guard filteredRows.indices.contains(row), let col = tableColumn, let kind = Column(rawValue: col.identifier.rawValue) else { return nil }
         let profile = filteredRows[row]
+        if kind == .autoSwitch { return NSNumber(value: profile.autoSwitch == true) }
         if kind.isScreen {
             let tag = kind == .virtual ? profile.virtualTag : profile.physicalTag
             return choices(profile, kind).firstIndex { $0.tag == tag } ?? 0
@@ -338,6 +348,9 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         switch kind {
         case .name: new.name = (value as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         case .controller: new.controller = (value as? String ?? "").replacingOccurrences(of: " ", with: "")
+        case .autoSwitch:
+            guard let state = value as? NSNumber else { return }
+            new.autoSwitch = state.boolValue ? true : nil
         case .virtual, .physical:
             let options = choices(old, kind)
             guard let i = value as? Int, options.indices.contains(i) else { return }

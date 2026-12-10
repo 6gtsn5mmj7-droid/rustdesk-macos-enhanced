@@ -13,6 +13,7 @@ struct ControllerProfile: Codable, Equatable {
     var name = ""
     var virtualTag = 0
     var physicalTag = 0
+    var autoSwitch: Bool?
 
     static func validID(_ value: String) -> Bool {
         !value.isEmpty && value.utf8.count <= 128 &&
@@ -93,7 +94,8 @@ struct Settings: Codable {
                 if let name { settings.profiles[index].name = name }
             } else {
                 settings.profiles.append(ControllerProfile(controller: controller, name: name ?? draft?.name ?? "",
-                                                          virtualTag: virtualTag, physicalTag: physicalTag))
+                                                          virtualTag: virtualTag, physicalTag: physicalTag,
+                                                          autoSwitch: draft?.autoSwitch))
             }
             return settings
         }

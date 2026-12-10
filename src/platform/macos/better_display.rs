@@ -33,8 +33,9 @@ pub(crate) struct Lease {
     display_id: u32,
 }
 
-// Apple mobile clients use the receiver's pairing and the virtual screen's own mode.
-// The high bit distinguishes these leases on the local socket. Agent.7 rejects them.
+// Unrecognized clients can use a receiver-side opt-in. Older agents reject 0xff.
+const CHECK_AUTO_SWITCH: u8 = 0xff;
+
 fn lease_header(login: &LoginRequest, keyboard: bool) -> Option<u8> {
     if !keyboard || login.option.disable_keyboard.enum_value() == Ok(BoolOption::Yes) {
         return None;
@@ -54,7 +55,7 @@ fn lease_header(login: &LoginRequest, keyboard: bool) -> Option<u8> {
     } else if login.my_platform == "Mac OS" && login.request_better_display {
         Some(len)
     } else {
-        None
+        Some(CHECK_AUTO_SWITCH)
     }
 }
 
@@ -68,6 +69,9 @@ impl Lease {
         let acquire = async {
             let mut socket = UnixStream::connect(path).await.ok()?;
             socket.write_u8(header).await.ok()?;
+            if header == CHECK_AUTO_SWITCH {
+                socket.write_u8(login.my_id.len() as u8).await.ok()?;
+            }
             socket.write_all(login.my_id.as_bytes()).await.ok()?;
             let display_id = socket.read_u32().await.ok()?;
             (display_id != 0).then_some(Self { socket, display_id })
@@ -158,7 +162,7 @@ mod tests {
         assert_eq!(lease_header(&login, true), None);
         login.option.clear();
         login.my_platform = "Mac OS".into();
-        assert_eq!(lease_header(&login, true), None);
+        assert_eq!(lease_header(&login, true), Some(CHECK_AUTO_SWITCH));
         login.request_better_display = true;
         assert_eq!(lease_header(&login, true), Some(9));
     }
