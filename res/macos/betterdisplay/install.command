@@ -26,15 +26,13 @@ if [[ -e "$data_dir/recovery.json" || -e "$data_dir/dynamic-recovery.json" ]]; t
 if [[ $# -gt 0 ]]; then
     controller="${1:-}"
     virtual_tag="${2:-}"
-    physical_tag="${3:-}"
+    # Optional preference for explicit physical mode. It never limits which
+    # online hardware is disconnected when virtual display switching is enabled.
+    physical_tag="${3:-0}"
     if [[ -z "$controller" ]]; then read -r -p "Controller RustDesk ID: " controller; fi
     if [[ -z "$virtual_tag" ]]; then
         "$bd" get -type=VirtualScreen -objectType=virtualScreen -identifiers
         read -r -p "Virtual screen definition tagID: " virtual_tag
-    fi
-    if [[ -z "$physical_tag" ]]; then
-        "$bd" get -type=Display -objectType=display -identifiers
-        read -r -p "Physical display tagID to disconnect during control: " physical_tag
     fi
     "$agent_bin" --configure "${controller// /}" "$virtual_tag" "$physical_tag" "${@:4}"
 fi

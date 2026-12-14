@@ -113,14 +113,15 @@ struct Settings: Codable {
             let draft = settings.drafts.firstIndex { $0.controller == controller }.map { settings.drafts.remove(at: $0) }
             if let index = settings.profiles.firstIndex(where: { $0.controller == controller }) {
                 settings.profiles[index].dynamicOnly = nil
-                settings.profiles[index].automaticPhysical = nil
+                settings.profiles[index].automaticPhysical = physicalTag == 0 ? true : nil
                 settings.profiles[index].virtualTag = virtualTag
                 settings.profiles[index].physicalTag = physicalTag
                 if let name { settings.profiles[index].name = name }
             } else {
                 settings.profiles.append(ControllerProfile(controller: controller, name: name ?? draft?.name ?? "",
                                                           virtualTag: virtualTag, physicalTag: physicalTag,
-                                                          autoSwitch: draft?.autoSwitch))
+                                                          autoSwitch: draft?.autoSwitch,
+                                                          automaticPhysical: physicalTag == 0 ? true : nil))
             }
             return settings
         }

@@ -315,11 +315,14 @@ do {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                            attributes: [.posixPermissions: 0o700])
     if args.first == "--configure" {
-        guard (4...5).contains(args.count), let v = Int(args[2]), let p = Int(args[3])
-        else { throw DisplayError("Expected --configure CONTROLLER_ID VIRTUAL_TAG PHYSICAL_TAG [NAME]") }
-        guard try bd(["get", "-type=VirtualScreen"] + select(v, definition: true) + ["-identifier=tagID"], until: now()+2) == String(v),
-              try physicalDisplays(until: now()+2).contains(where: { $0.tag == p })
-        else { throw DisplayError("Check the virtual definition and connected physical display tag IDs") }
+        guard (3...5).contains(args.count), let v = Int(args[2]), v > 0,
+              let p = Int(args.count >= 4 ? args[3] : "0"), p >= 0
+        else { throw DisplayError("Expected --configure CONTROLLER_ID VIRTUAL_TAG [PREFERRED_PHYSICAL_TAG_OR_0 [NAME]]") }
+        guard try bd(["get", "-type=VirtualScreen"] + select(v, definition: true) + ["-identifier=tagID"], until: now()+2) == String(v)
+        else { throw DisplayError("Check the virtual definition tag ID") }
+        if p > 0, try !physicalDisplays(until: now()+2).contains(where: { $0.tag == p }) {
+            throw DisplayError("Check the preferred physical display tag ID or use 0 for automatic selection")
+        }
         try Settings.savePairing(controller: args[1], virtualTag: v, physicalTag: p, name: args.count == 5 ? args[4] : nil)
     } else if args.isEmpty {
         let app = NSApplication.shared
