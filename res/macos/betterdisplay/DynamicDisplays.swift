@@ -315,13 +315,16 @@ final class DynamicDisplays {
         guard let first = originals.first?.id ?? (state.reconnect == nil ? replacementPrimary() : nil)
         else { throw DisplayError("Waiting for the original displays to return") }
         guard makePrimary(first) else { throw DisplayError("Cannot restore original primary") }
+        // A successful BetterDisplay reconnect and readback can consume nearly
+        // the entire CLI budget. WindowServer removal is a separate operation.
+        let removalEnd = now() + 2.5
         let old = ids
         screens.removeAll()
-        while old.contains(where: { CGDisplayIsOnline($0) > 0 }) && now() < end { usleep(40_000) }
+        while old.contains(where: { CGDisplayIsOnline($0) > 0 }) && now() < removalEnd { usleep(40_000) }
         guard !old.contains(where: { CGDisplayIsOnline($0) > 0 }), CGDisplayIsActive(first) > 0
         else { throw DisplayError("Waiting for virtual display removal") }
         if originals.count == state.original.count {
-            try Placement.apply(originals, until: end)
+            try Placement.apply(originals, until: removalEnd)
         }
         guard CGMainDisplayID() == first else { throw DisplayError("Physical primary changed during recovery") }
         if !originals.isEmpty {
