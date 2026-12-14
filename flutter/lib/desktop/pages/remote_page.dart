@@ -1310,6 +1310,7 @@ class _ImagePaintState extends State<ImagePaint> {
   /// Unzoomed Adaptive/Custom views preserve macOS cursors' point dimensions.
   double _getDesktopCursorScale(CanvasModel c, double dpr) {
     final peer = widget.ffi.ffiModel;
+    if (peer.macDisplayPoints) return zoomCursor.value ? c.scale : 1.0;
     if (!zoomCursor.value &&
         peer.pi.platform == kPeerPlatformMacOS &&
         (c.viewStyle.style == kRemoteViewStyleAdaptive ||
@@ -1359,7 +1360,7 @@ class _ImagePaintState extends State<ImagePaint> {
   Widget _buildScrollbarNonTextureRender(
       ImageModel m, Size imageSize, double s) {
     double sizeScale = s;
-    if (widget.ffi.ffiModel.isPeerLinux) {
+    if (widget.ffi.ffiModel.useLogicalDisplaySize) {
       final displays = widget.ffi.ffiModel.pi.getCurDisplays();
       if (displays.isNotEmpty) {
         sizeScale = s / displays[0].scale;
@@ -1374,7 +1375,7 @@ class _ImagePaintState extends State<ImagePaint> {
   Widget _buildScrollAutoNonTextureRender(
       ImageModel m, CanvasModel c, double s) {
     double sizeScale = s;
-    if (widget.ffi.ffiModel.isPeerLinux) {
+    if (widget.ffi.ffiModel.useLogicalDisplaySize) {
       final displays = widget.ffi.ffiModel.pi.getCurDisplays();
       if (displays.isNotEmpty) {
         sizeScale = s / displays[0].scale;
@@ -1399,14 +1400,14 @@ class _ImagePaintState extends State<ImagePaint> {
     if (rect == null) {
       return Container();
     }
-    final isPeerLinux = ffiModel.isPeerLinux;
+    final logical = ffiModel.useLogicalDisplaySize;
     final curDisplay = ffiModel.pi.currentDisplay;
     for (var i = 0; i < displays.length; i++) {
       final textureId = widget.ffi.textureModel
           .getTextureId(curDisplay == kAllDisplayValue ? i : curDisplay);
       if (true) {
         // both "textureId.value != -1" and "true" seems ok
-        final sizeScale = isPeerLinux ? s / displays[i].scale : s;
+        final sizeScale = logical ? s / displays[i].scale : s;
         children.add(Positioned(
           left: (displays[i].x - rect.left) * s + offset.dx,
           top: (displays[i].y - rect.top) * s + offset.dy,

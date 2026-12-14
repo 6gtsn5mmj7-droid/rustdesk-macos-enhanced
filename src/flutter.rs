@@ -941,6 +941,13 @@ impl InvokeUiSession for FlutterHandler {
                 ("features", &features),
                 ("current_display", &pi.current_display.to_string()),
                 ("better_display_id", &pi.better_display_id.to_string()),
+                ("mac_display_status", &pi.mac_display_status),
+                ("mac_display_ids", &json!(pi.mac_display_ids).to_string()),
+                ("mac_display_points", &pi.mac_display_points.to_string()),
+                (
+                    "mac_physical_disconnected",
+                    &pi.mac_physical_disconnected.to_string(),
+                ),
                 ("resolutions", &resolutions),
                 ("platform_additions", &pi.platform_additions),
             ],

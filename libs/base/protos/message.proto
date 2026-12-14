@@ -87,6 +87,8 @@ message LoginRequest {
   bytes trusted_device_v2_token = 18;
   bool trusted_device_v2_supported = 19;
   bool request_better_display = 1001;
+  string mac_display_v1 = 1002; // Optional, bounded JSON. Empty retains pre-v1 behavior.
+  bool mac_display_points = 1003; // Can use Quartz points independently of per-display video density.
 }
 
 message Terminal {
@@ -139,6 +141,10 @@ message PeerInfo {
   string platform_additions = 12;
   WindowsSessions windows_sessions = 13;
   uint32 better_display_id = 1001; // Active Quartz display selected for this connection.
+  string mac_display_status = 1002;
+  repeated uint32 mac_display_ids = 1003; // Lease order, independent of the current monitor indices.
+  bool mac_physical_disconnected = 1004;
+  bool mac_display_points = 1005; // Negotiated once per connection, also for cursor coordinates.
 }
 
 message WindowsSession {  
@@ -877,6 +883,8 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    string mac_display_update_v1 = 1002;
+    bool mac_display_updated_v1 = 1003;
   }
 }
 

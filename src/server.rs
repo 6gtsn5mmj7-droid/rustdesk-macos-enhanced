@@ -484,9 +484,9 @@ impl Server {
                 s.on_subscribe(conn.clone());
             }
         }
+        self.connections.insert(conn.id(), conn);
         #[cfg(target_os = "macos")]
         self.update_enable_retina();
-        self.connections.insert(conn.id(), conn);
     }
 
     pub fn remove_connection(&mut self, conn: &ConnInner) {
@@ -608,7 +608,14 @@ impl Server {
                 video_service_count += 1;
             }
         }
-        *scrap::quartz::ENABLE_RETINA.lock().unwrap() = video_service_count < 2;
+        // Capture resolution is shared by subscribers. Mixed-density streams are
+        // safe only while every connection understands logical display origins.
+        let points = !self.connections.is_empty()
+            && self
+                .connections
+                .values()
+                .all(|conn| conn.mac_display_points);
+        *scrap::quartz::ENABLE_RETINA.lock().unwrap() = video_service_count < 2 || points;
     }
 }
 

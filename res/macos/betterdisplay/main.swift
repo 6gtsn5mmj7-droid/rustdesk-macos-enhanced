@@ -42,6 +42,7 @@ final class Client {
     let fd: Int32
     var initial = [UInt8]()
     var active = false
+    var dynamic = false
     var deadline = now() + 2
     init(_ fd: Int32) { self.fd = fd }
     deinit { close(fd) }
@@ -49,6 +50,7 @@ final class Client {
 
 final class Agent {
     let displays: Displays
+    let dynamic = DynamicDisplays(directory: directory)
     var clients = [Int32: Client]()
     var retryAt = 0.0
     var lastError = ""
@@ -58,8 +60,9 @@ final class Agent {
     var hasLease: Bool { clients.values.contains { $0.active } }
 
     func recover() {
-        guard !hasLease, displays.pending, inConsoleSession(), now() >= retryAt else { return }
+        guard !hasLease, displays.pending || dynamic.pending, inConsoleSession(), now() >= retryAt else { return }
         do {
+            if dynamic.pending { try dynamic.restore() }
             try displays.restore()
             lastError = ""
         } catch {
@@ -77,7 +80,7 @@ final class Agent {
                 recover()
             } else {
                 // Give an already-reconnecting client time to inherit the same display.
-                retryAt = now() + 1.5
+                retryAt = now() + (client.dynamic ? 15 : 1.5)
             }
         }
         if goodbye {
@@ -107,6 +110,7 @@ final class Agent {
                 return
             }
             guard let header = client.initial.first else { remove(client); return }
+            if header == 0xfe { receiveDisplayRequest(client); return }
             let checkAutoSwitch = header == 0xff
             let prefix = checkAutoSwitch ? 2 : 1
             guard client.initial.count >= prefix else { return }
@@ -118,6 +122,7 @@ final class Agent {
                 let controller = String(decoding: client.initial.dropFirst(prefix), as: UTF8.self)
                 guard inConsoleSession(), let settings = try Settings.load(), settings.enabled,
                       let profile = settings.profiles.first(where: { $0.controller == controller }),
+                      !dynamic.pending, profile.dynamicOnly != true,
                       !checkAutoSwitch || profile.autoSwitch == true
                 else { remove(client); return }
                 let id = try displays.acquire(DisplayLayout(virtualTag: profile.virtualTag, physicalTag: profile.physicalTag,
@@ -130,11 +135,104 @@ final class Agent {
             } catch { logFailure(error); remove(client); recover() }
             return
         }
+        if client.dynamic {
+            client.initial.append(contentsOf: bytes)
+            receiveDynamicCommands(client)
+            return
+        }
         for byte in bytes {
             switch byte {
             case 72: client.deadline = now() + 36 // H
             case 82: remove(client, goodbye: true); return // R
             default: remove(client); return
+            }
+        }
+    }
+
+    // 0xfe, ID length, ID, big-endian payload length, payload. Older helpers
+    // reject the reserved prefix without accidentally requesting a preset.
+    private func receiveDisplayRequest(_ client: Client) {
+        let bytes = client.initial
+        guard bytes.count >= 2 else { return }
+        let length = Int(bytes[1])
+        guard (1...64).contains(length) else { remove(client); return }
+        let start = 4 + length
+        guard bytes.count >= start else { return }
+        let size = Int(bytes[start - 2]) * 256 + Int(bytes[start - 1])
+        guard (1...1024).contains(size), bytes.count <= start + size else { remove(client); return }
+        guard bytes.count == start + size else { return }
+        let rawID = bytes[2..<(2 + length)]
+        guard rawID.allSatisfy({ (48...57).contains($0) }) else { remove(client); return }
+        let id = String(decoding: rawID, as: UTF8.self)
+        func decline(_ code: UInt8) {
+            let reply: [UInt8] = [0, 0, 0, 0, code]
+            _ = write(client.fd, reply, reply.count)
+            remove(client)
+        }
+        do {
+            guard inConsoleSession(), let settings = try Settings.load(), settings.enabled,
+                  let profile = settings.profiles.first(where: { $0.controller == id })
+            else { decline(1); return }
+            let payload = Data(bytes[start...])
+            if payload == Data("physical".utf8) {
+                guard let target = DynamicDisplays.physicalTarget(profile.physicalTag)
+                else { decline(2); return }
+                var value = target.bigEndian
+                _ = write(client.fd, &value, 4)
+                remove(client)
+                return
+            }
+            guard !displays.pending, dynamic.owner == nil || dynamic.owner == id
+            else { decline(2); return }
+            guard let request = try? JSONDecoder().decode(DynamicRequest.self, from: payload), request.valid
+            else { decline(3); return }
+            try dynamic.acquire(request, profile: profile, allowDisconnect: settings.disconnectPhysical,
+                                rejoining: !hasLease)
+            var reply = [UInt8]()
+            for screen in dynamic.ids {
+                withUnsafeBytes(of: screen.bigEndian) { reply.append(contentsOf: $0) }
+            }
+            reply.append(dynamic.disconnected ? 1 : 0)
+            client.initial.removeAll()
+            client.active = true
+            client.dynamic = true
+            client.deadline = now() + 36
+            if write(client.fd, reply, reply.count) != reply.count { remove(client, goodbye: true) }
+        } catch {
+            logFailure(error)
+            // Do not tell the receiver to enumerate a half-created desktop.
+            if !hasLease && dynamic.pending && dynamic.owner == nil { retryAt = 0; recover() }
+            decline(4)
+        }
+    }
+
+    private func receiveDynamicCommands(_ client: Client) {
+        while let command = client.initial.first {
+            switch command {
+            case 72: // H
+                client.initial.removeFirst()
+                client.deadline = now() + 36
+            case 82: // R
+                remove(client, goodbye: true)
+                return
+            case 85: // U, big-endian length, JSON
+                guard client.initial.count >= 3 else { return }
+                let size = Int(client.initial[1]) * 256 + Int(client.initial[2])
+                guard (1...1024).contains(size) else { remove(client, goodbye: true); return }
+                guard client.initial.count >= 3 + size else { return }
+                let data = Data(client.initial[3..<(3 + size)])
+                client.initial.removeFirst(3 + size)
+                var reply: UInt8 = 0
+                do {
+                    if inConsoleSession(), let settings = try Settings.load(), settings.enabled,
+                       settings.profiles.contains(where: { $0.controller == dynamic.owner }),
+                       clients.values.filter({ $0.active }).count == 1 {
+                        try dynamic.update(JSONDecoder().decode(DynamicRequest.self, from: data))
+                        reply = 1
+                    }
+                } catch { logFailure(error) }
+                if write(client.fd, &reply, 1) != 1 { remove(client, goodbye: true); return }
+            default: remove(client, goodbye: true); return
             }
         }
     }
@@ -148,13 +246,13 @@ final class Agent {
         signal(SIGTERM) { _ in stopping = 1 }
         while stopping == 0 {
             autoreleasepool {
-                if hasLease && displays.lostVirtualDisplay {
+                if hasLease && (displays.lostVirtualDisplay || dynamic.lost) {
                     // A manual virtual disconnect must also give the local user their monitor back.
                     clients = clients.filter { !$0.value.active }
                     retryAt = 0
                 }
                 for client in Array(clients.values) where now() >= client.deadline || (client.active && !inConsoleSession()) {
-                    remove(client)
+                    remove(client, goodbye: client.dynamic)
                 }
                 recover()
                 var fds = [pollfd(fd: server, events: Int16(POLLIN), revents: 0)] +
@@ -177,6 +275,9 @@ final class Agent {
                     }
                 }
             }
+        }
+        if dynamic.pending && inConsoleSession() {
+            do { try dynamic.restore() } catch { logFailure(error) }
         }
         if displays.pending && inConsoleSession() {
             do { try displays.restore() } catch { logFailure(error) }

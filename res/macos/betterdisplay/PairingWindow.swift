@@ -149,7 +149,9 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
 
     private func choices(_ profile: ControllerProfile, _ kind: Column) -> [DisplayChoice] {
         let tag = kind == .virtual ? profile.virtualTag : profile.physicalTag
-        var values = [DisplayChoice(tag: 0, name: "请选择")] + screens(kind)
+        let keep = kind == .physical && profile.dynamicOnly == true
+        var values = [DisplayChoice(tag: 0, name: keep ? "保持连接" : "请选择")] + screens(kind)
+        if kind == .virtual { values.append(DisplayChoice(tag: -1, name: "仅动态建屏")) }
         if tag != 0 && !values.contains(where: { $0.tag == tag }) {
             values.append(DisplayChoice(tag: tag, name: "当前不可用"))
         }
@@ -163,7 +165,8 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         case .autoSwitch: return row.autoSwitch == true ? "自动切屏" : ""
         case .virtual, .physical:
             let tag = kind == .virtual ? row.virtualTag : row.physicalTag
-            guard tag != 0 else { return "请选择" }
+            if kind == .virtual && row.dynamicOnly == true { return "仅动态建屏" }
+            guard tag != 0 else { return row.dynamicOnly == true ? "保持连接" : "请选择" }
             return "\(screens(kind).first { $0.tag == tag }?.name ?? "当前不可用")（#\(tag)）"
         }
     }
@@ -325,7 +328,7 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         let cell = col.dataCell as! NSPopUpButtonCell
         cell.removeAllItems()
         for choice in choices(filteredRows[row], kind) {
-            cell.addItem(withTitle: choice.tag == 0 ? choice.name : "\(choice.name)（#\(choice.tag)）")
+            cell.addItem(withTitle: choice.tag <= 0 ? choice.name : "\(choice.name)（#\(choice.tag)）")
         }
         return cell
     }
@@ -336,7 +339,8 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         if kind == .autoSwitch { return NSNumber(value: profile.autoSwitch == true) }
         if kind.isScreen {
             let tag = kind == .virtual ? profile.virtualTag : profile.physicalTag
-            return choices(profile, kind).firstIndex { $0.tag == tag } ?? 0
+            let selection = kind == .virtual && profile.dynamicOnly == true ? -1 : tag
+            return choices(profile, kind).firstIndex { $0.tag == selection } ?? 0
         }
         return text(profile, kind)
     }
@@ -350,11 +354,20 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         case .controller: new.controller = (value as? String ?? "").replacingOccurrences(of: " ", with: "")
         case .autoSwitch:
             guard let state = value as? NSNumber else { return }
+            if old.dynamicOnly == true {
+                status.stringValue = "仅动态建屏的主控需要从增强版请求，无需自动切屏。"
+                table.reloadData()
+                return
+            }
             new.autoSwitch = state.boolValue ? true : nil
         case .virtual, .physical:
             let options = choices(old, kind)
             guard let i = value as? Int, options.indices.contains(i) else { return }
-            if kind == .virtual { new.virtualTag = options[i].tag } else { new.physicalTag = options[i].tag }
+            if kind == .virtual {
+                new.dynamicOnly = options[i].tag == -1 ? true : nil
+                new.virtualTag = max(0, options[i].tag)
+                if new.dynamicOnly == true { new.autoSwitch = nil }
+            } else { new.physicalTag = options[i].tag }
         }
         if old != new { change(old, to: new) }
     }

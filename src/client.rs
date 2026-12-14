@@ -3624,6 +3624,14 @@ impl LoginConfigHandler {
 
     #[inline]
     pub fn get_custom_resolution(&self, display: i32) -> Option<(i32, i32)> {
+        #[cfg(all(target_os = "macos", feature = "flutter"))]
+        if self
+            .peer_info
+            .as_ref()
+            .is_some_and(|pi| !pi.mac_display_ids.is_empty())
+        {
+            return None;
+        }
         // The macOS Flutter controller matches Quartz IDs and validates the target's modes.
         #[cfg(all(target_os = "macos", feature = "flutter"))]
         if self.peer_info.as_ref().map(|pi| pi.platform.as_str()) == Some("Mac OS")
@@ -3888,6 +3896,13 @@ impl LoginConfigHandler {
             avatar,
             ..Default::default()
         };
+        #[cfg(all(target_os = "macos", feature = "flutter"))]
+        if self.conn_type == ConnType::DEFAULT_CONN && !self.get_toggle_option("view-only") {
+            crate::platform::better_display::configure_login(
+                &mut lr,
+                &self.get_ui_flutter("mac-display-v1"),
+            );
+        }
         if self.skips_saved_password() {
             lr.password.clear();
         }

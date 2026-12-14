@@ -18,6 +18,7 @@ import 'package:flutter_hbb/models/cm_file_model.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/group_model.dart';
 import 'mac_display_preference.dart';
+import 'mac_display_plan.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
@@ -111,6 +112,18 @@ class FfiModel with ChangeNotifier {
   int? lastUserDisplay;
   final privacyNotice = 0.obs;
   MacDisplayPreference? _pendingMacDisplay;
+  final macDisplays = MacDisplaySession();
+  bool _isMonitorWindow = false;
+  bool macDisplayPoints = false;
+  bool get useLogicalDisplaySize => isPeerLinux || macDisplayPoints;
+
+  void _clearMacLease() {
+    if (!macDisplays.active) return;
+    macDisplays.clear();
+    for (final key in ['mac_display_status', 'mac_display_ids', 'mac_physical_disconnected', 'better_display_id']) {
+      cachedPeerData.peerInfo.remove(key);
+    }
+  }
 
   bool get _macRemoteDesktop =>
       isMacOS &&
@@ -119,6 +132,7 @@ class FfiModel with ChangeNotifier {
 
   bool get _rememberMacDisplay =>
       _macRemoteDesktop &&
+      !macDisplays.active &&
       bind.peerGetSessionsCount(
               id: parent.target!.id, connType: ConnType.defaultConn.index) ==
           1 &&
@@ -248,7 +262,7 @@ class FfiModel with ChangeNotifier {
     if (displays.isEmpty) {
       return null;
     }
-    if (isPeerLinux) {
+    if (useLogicalDisplaySize) {
       useDisplayScale = true;
     }
     int scale(int len, double s) {
@@ -296,6 +310,7 @@ class FfiModel with ChangeNotifier {
     // forcefully disable relative mouse mode to prevent the user from being trapped.
     final hasKeyboardPerm = _permissions['keyboard'] != false;
     if (hadKeyboardPerm && !hasKeyboardPerm) {
+      _clearMacLease();
       final inputModel = parent.target?.inputModel;
       if (inputModel != null && inputModel.relativeMouseMode.value) {
         inputModel.setRelativeMouseMode(false);
@@ -312,6 +327,8 @@ class FfiModel with ChangeNotifier {
   clear() {
     _pi = PeerInfo();
     privacyNotice.value = 0;
+    macDisplayPoints = false;
+    macDisplays.clear();
     _pendingMacDisplay = null;
     lastUserDisplay = null;
     _cancelPendingMonitorRestore();
@@ -1445,6 +1462,7 @@ class FfiModel with ChangeNotifier {
     _pi.username = evt['username'];
     _pi.hostname = evt['hostname'];
     _pi.platform = evt['platform'];
+    macDisplayPoints = _macRemoteDesktop && evt['mac_display_points'] == 'true';
     _pi.sasEnabled = evt['sas_enabled'] == 'true';
     final currentDisplay = int.parse(evt['current_display']);
     if (_pi.primaryDisplay == kInvalidDisplayIndex) {
@@ -1511,9 +1529,27 @@ class FfiModel with ChangeNotifier {
       // New monitor windows keep their selection in currentDisplay.
       var last = lastUserDisplay ?? _pi.currentDisplay;
       _pendingMacDisplay = null;
+      if (_macRemoteDesktop) {
+        final saved = bind.mainGetPeerFlutterOptionSync(id: peerId, k: MacDisplayPlan.key);
+        macDisplays.start(evt, saved, parent.target?.inputModel.imageWidgetSize,
+            _isMonitorWindow ? null : (request) {
+          if (keyboard && !viewOnly && parent.target?.closed == false) {
+            bind.sessionSetFlutterOption(sessionId: sessionId,
+                k: MacDisplayPlan.updateKey, v: request);
+          }
+        });
+        if (!isCache && !_isMonitorWindow && saved.isNotEmpty) {
+          final notice = macDisplayNotice(macDisplays.status);
+          if (notice != null) showToast(notice);
+        }
+      }
       final linkedId = int.tryParse(evt['better_display_id']?.toString() ?? '');
-      if (_macRemoteDesktop && linkedId != null && linkedId > 0 &&
+      if (macDisplays.active && _isMonitorWindow) {
+        last = _pi.currentDisplay;
+      } else if (_macRemoteDesktop && linkedId != null && linkedId > 0 &&
           !isCache && _pi.tryGetDisplayIfNotAllDisplay(display: currentDisplay)?.macDisplayId == linkedId) {
+        last = currentDisplay;
+      } else if (!isCache && _macRemoteDesktop && macDisplays.status.isNotEmpty) {
         last = currentDisplay;
       } else if (!isCache && _rememberMacDisplay) {
         final pref = MacDisplayPreference.decode(bind.mainGetPeerFlutterOptionSync(
@@ -1575,6 +1611,14 @@ class FfiModel with ChangeNotifier {
       }
     }
 
+    if (_macRemoteDesktop && !_isMonitorWindow && !isCache &&
+        _pi.platformAdditions['mac_display_v1'] != true) {
+      final mode = MacDisplayPlan.decode(bind.mainGetPeerFlutterOptionSync(
+          id: peerId, k: MacDisplayPlan.key))?.mode;
+      if (mode == MacScreenMode.dynamic || mode == MacScreenMode.physical) {
+        showToast('远端版本不支持指定此屏幕，已使用原有显示策略。');
+      }
+    }
     _pi.isSet.value = true;
     stateGlobal.resetLastResolutionGroupValues(peerId);
 
@@ -1645,6 +1689,18 @@ class FfiModel with ChangeNotifier {
 
     final screenRectList = await getScreenRectList();
     if (screenRectList.length <= 1) {
+      return;
+    }
+
+    if (macDisplays.active) {
+      if (_isMonitorWindow || bind.peerGetSessionsCount(
+          id: peerId, connType: ConnType.defaultConn.index) > 1) return;
+      final order = macDisplays.orderedIndices(_pi.displays.map((d) => d.macDisplayId).toList());
+      if (order.isEmpty) return;
+      await tryMoveToScreenAndSetFullscreen(screenRectList.first);
+      for (var i = 1; i < min(order.length, screenRectList.length); i++) {
+        openMonitorInNewTabOrWindow(order[i], peerId, _pi, screenRect: screenRectList[i]);
+      }
       return;
     }
 
@@ -1781,6 +1837,9 @@ class FfiModel with ChangeNotifier {
       }
       _pi.displays.value = newDisplays;
       _pi.displaysCount.value = _pi.displays.length;
+      if (macDisplays.lostAll(newDisplays.map((d) => d.macDisplayId))) {
+        _clearMacLease();
+      }
 
       if (_pi.currentDisplay == kAllDisplayValue) {
         updateCurDisplay(sessionId);
@@ -1835,6 +1894,10 @@ class FfiModel with ChangeNotifier {
     } else {
       try {
         final updateJson = json.decode(updateData) as Map<String, dynamic>;
+        if (macDisplays.canUpdate && updateJson['mac_display_update_failed'] == true) {
+          macDisplays.retryOnNextChange();
+          showToast('远端未能应用显示设置，请检查显示助手或重新连接。');
+        }
         for (final key in updateJson.keys) {
           _pi.platformAdditions[key] = updateJson[key];
         }
@@ -1937,6 +2000,7 @@ class FfiModel with ChangeNotifier {
     }
     if (_viewOnly != value) {
       _viewOnly = value;
+      if (value) _clearMacLease();
       notifyListeners();
     }
   }
@@ -2527,7 +2591,7 @@ class CanvasModel with ChangeNotifier {
     }
 
     _devicePixelRatio = ui.window.devicePixelRatio;
-    if (kIgnoreDpi) {
+    if (kIgnoreDpi && parent.target?.ffiModel.macDisplayPoints != true) {
       if (style == kRemoteViewStyleOriginal) {
         _scale = 1.0 / _devicePixelRatio;
       } else if (_scale != 0 && style == kRemoteViewStyleCustom) {
@@ -2859,7 +2923,8 @@ class CanvasModel with ChangeNotifier {
   reset() {
     _scale = _lastViewStyle.scale;
     _devicePixelRatio = ui.window.devicePixelRatio;
-    if (kIgnoreDpi && _lastViewStyle.style == kRemoteViewStyleOriginal) {
+    if (kIgnoreDpi && parent.target?.ffiModel.macDisplayPoints != true &&
+        _lastViewStyle.style == kRemoteViewStyleOriginal) {
       _scale = 1.0 / _devicePixelRatio;
     }
     _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());
@@ -4253,6 +4318,9 @@ class FFI {
     }
 
     final isNewPeer = tabWindowId == null;
+    // Both moving a tab and opening a second monitor load cached peer info.
+    // Only the latter must leave sizing to the original session window.
+    ffiModel._isMonitorWindow = !isNewPeer && display != null;
     // If tabWindowId != null, this session is a "tab -> window" one.
     // Else this session is a new one.
     if (isNewPeer) {

@@ -383,6 +383,22 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn save_flutter_option(&self, k: String, v: String) {
+        #[cfg(all(target_os = "macos", feature = "flutter"))]
+        if k == "mac-display-update-v1" {
+            let active = self
+                .lc
+                .read()
+                .unwrap()
+                .peer_info
+                .as_ref()
+                .is_some_and(|pi| pi.platform == "Mac OS" && !pi.mac_display_ids.is_empty());
+            if active {
+                if let Some(msg) = crate::platform::better_display::update_message(v) {
+                    self.send(Data::Message(msg));
+                }
+            }
+            return;
+        }
         self.lc.write().unwrap().save_ui_flutter(k, v);
     }
 
@@ -1848,7 +1864,10 @@ impl<T: InvokeUiSession> Interface for Session<T> {
                     // Only a single display can unambiguously inherit an index-based preference.
                     let mut lc = self.lc.write().unwrap();
                     let key = "mac-display-preference-v1";
-                    if pi.displays.len() == 1 && lc.get_ui_flutter(key).is_empty() {
+                    if pi.mac_display_ids.is_empty()
+                        && pi.displays.len() == 1
+                        && lc.get_ui_flutter(key).is_empty()
+                    {
                         if let (Ok(id), Some(r)) = (
                             pi.displays[0].name.parse::<u32>(),
                             lc.custom_resolutions.get("0"),

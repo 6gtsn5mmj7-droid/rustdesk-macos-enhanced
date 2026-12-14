@@ -14,17 +14,23 @@ struct ControllerProfile: Codable, Equatable {
     var virtualTag = 0
     var physicalTag = 0
     var autoSwitch: Bool?
+    var dynamicOnly: Bool?
 
     static func validID(_ value: String) -> Bool {
         !value.isEmpty && value.utf8.count <= 128 &&
             value.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.union(.controlCharacters)) == nil
     }
 
-    var complete: Bool { !controller.isEmpty && virtualTag > 0 && physicalTag > 0 }
+    var complete: Bool {
+        !controller.isEmpty && (dynamicOnly == true || (virtualTag > 0 && physicalTag > 0))
+    }
 
     func validate(draft: Bool) throws {
         guard (controller.isEmpty && draft) || Self.validID(controller) else {
             throw DisplayError("RustDesk ID 不能包含空白或控制字符，最长为 128 字节。")
+        }
+        guard dynamicOnly != true || (virtualTag == 0 && autoSwitch != true) else {
+            throw DisplayError("仅动态建屏的主控不能自动切换到预设屏。")
         }
         guard virtualTag >= 0, physicalTag >= 0, virtualTag == 0 || virtualTag != physicalTag,
               draft != complete else { throw DisplayError("请选择不同的虚拟屏和物理屏。") }
@@ -40,7 +46,7 @@ struct Settings: Codable {
 
     init() {}
 
-    private enum CodingKeys: String, CodingKey { case profiles, drafts, enabled, disconnectPhysical }
+    private enum CodingKeys: String, CodingKey { case profiles, drafts, enabled, disconnectPhysical, dynamicProfiles }
     private enum LegacyKeys: String, CodingKey { case controller, virtualTag, physicalTag }
 
     init(from decoder: Decoder) throws {
@@ -49,6 +55,7 @@ struct Settings: Codable {
         disconnectPhysical = try values.decodeIfPresent(Bool.self, forKey: .disconnectPhysical) ?? true
         if values.contains(.profiles) {
             profiles = try values.decode([ControllerProfile].self, forKey: .profiles)
+            profiles += try values.decodeIfPresent([ControllerProfile].self, forKey: .dynamicProfiles) ?? []
         } else {
             let legacy = try decoder.container(keyedBy: LegacyKeys.self)
             profiles = [try ControllerProfile(controller: legacy.decode(String.self, forKey: .controller),
@@ -57,6 +64,18 @@ struct Settings: Codable {
         }
         drafts = try values.decodeIfPresent([ControllerProfile].self, forKey: .drafts) ?? []
         try validate()
+    }
+
+    // Older agents require virtualTag > 0 in every complete profile. Keep
+    // dynamic-only rows in an optional key so a rollback can still read presets.
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        let dynamic = profiles.filter { $0.dynamicOnly == true }
+        try values.encode(profiles.filter { $0.dynamicOnly != true }, forKey: .profiles)
+        if !dynamic.isEmpty { try values.encode(dynamic, forKey: .dynamicProfiles) }
+        try values.encode(drafts, forKey: .drafts)
+        try values.encode(enabled, forKey: .enabled)
+        try values.encode(disconnectPhysical, forKey: .disconnectPhysical)
     }
 
     private func validate() throws {
@@ -89,6 +108,7 @@ struct Settings: Codable {
             var settings = previous ?? Settings()
             let draft = settings.drafts.firstIndex { $0.controller == controller }.map { settings.drafts.remove(at: $0) }
             if let index = settings.profiles.firstIndex(where: { $0.controller == controller }) {
+                settings.profiles[index].dynamicOnly = nil
                 settings.profiles[index].virtualTag = virtualTag
                 settings.profiles[index].physicalTag = physicalTag
                 if let name { settings.profiles[index].name = name }
@@ -148,7 +168,7 @@ struct Recovery: Codable {
 
 // WindowServer creates this "unkn"/"virt" framebuffer when the last real output disappears.
 // A sole synthetic framebuffer and a missing physical record distinguish this from normal retries.
-private func hasOnlyHeadlessFramebuffer(until end: Double) -> Bool {
+func hasOnlyHeadlessFramebuffer(until end: Double) -> Bool {
     let id = CGMainDisplayID()
     var count: UInt32 = 0
     guard CGGetOnlineDisplayList(0, nil, &count) == .success, count == 1,

@@ -22,7 +22,7 @@ if [[ ! -x "$agent_bin" ]]; then echo "Place this installer beside rustdesk-disp
 if [[ "$(id -u)" == 0 ]]; then echo "Run this installer as the logged-in user."; exit 1; fi
 bd=/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay
 data_dir="$HOME/.rustdesk-betterdisplay"
-if [[ -e "$data_dir/recovery.json" ]]; then echo "Finish active display recovery before reinstalling."; exit 1; fi
+if [[ -e "$data_dir/recovery.json" || -e "$data_dir/dynamic-recovery.json" ]]; then echo "Finish active display recovery before reinstalling."; exit 1; fi
 if [[ $# -gt 0 ]]; then
     controller="${1:-}"
     virtual_tag="${2:-}"

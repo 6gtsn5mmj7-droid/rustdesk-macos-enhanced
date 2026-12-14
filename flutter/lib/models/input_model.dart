@@ -1530,6 +1530,7 @@ class InputModel {
   /// Update the image widget size for center calculation.
   void updateImageWidgetSize(Size size) {
     _relativeMouse.updateImageWidgetSize(size);
+    if (isMacOS) parent.target?.ffiModel.macDisplays.resize(size);
   }
 
   void toggleRelativeMouseMode() {

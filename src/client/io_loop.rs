@@ -2524,6 +2524,14 @@ impl<T: InvokeUiSession> Remote<T> {
                         log::info!("update supported encoding:{:?}", e);
                         self.handler.lc.write().unwrap().supported_encoding = e;
                     }
+                    #[cfg(all(target_os = "macos", feature = "flutter"))]
+                    Some(misc::Union::MacDisplayUpdatedV1(ok)) => {
+                        self.handler.set_platform_additions(if ok {
+                            r#"{"mac_display_update_failed":false}"#
+                        } else {
+                            r#"{"mac_display_update_failed":true}"#
+                        });
+                    }
                     Some(misc::Union::FollowCurrentDisplay(d_idx)) => {
                         self.handler.set_current_display(d_idx);
                     }

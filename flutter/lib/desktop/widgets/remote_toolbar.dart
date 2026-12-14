@@ -23,6 +23,7 @@ import '../../models/platform_model.dart';
 import '../../common/shared_state.dart';
 import './popup_menu.dart';
 import './kb_layout_type_chooser.dart';
+import 'mac_display_dialog.dart';
 import 'package:flutter_hbb/utils/scale.dart';
 import 'package:flutter_hbb/common/widgets/custom_scale_base.dart';
 
@@ -1769,18 +1770,26 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         scrollStyle(state, colorScheme),
         imageQuality(),
         codec(),
-        if (ffi.connType == ConnType.defaultConn)
+        if (ffi.connType == ConnType.defaultConn &&
+            (!ffiModel.macDisplays.active ||
+                !ffiModel.macDisplays.owns(pi.tryGetDisplayIfNotAllDisplay(display: pi.currentDisplay)?.macDisplayId)))
           _ResolutionsMenu(
             id: widget.id,
             ffi: widget.ffi,
             screenAdjustor: _screenAdjustor,
           ),
         if (isMacOS && ffi.connType == ConnType.defaultConn &&
+            pi.platformAdditions['mac_display_v1'] == true)
+          MenuButton(
+            ffi: ffi,
+            onPressed: () => showMacDisplaySettings(context, id, ffi: ffi),
+            child: const Text('远程显示器…'),
+          )
+        else if (isMacOS && ffi.connType == ConnType.defaultConn &&
             pi.platformAdditions['better_display'] == true)
           CkbMenuButton(
-            value: bind.mainGetPeerFlutterOptionSync(id: id, k: 'better-display') != 'N',
-            onChanged: (value) => bind.sessionSetFlutterOption(
-                sessionId: ffi.sessionId, k: 'better-display', v: value == true ? 'Y' : 'N'),
+            value: legacyMacDisplayEnabled(id),
+            onChanged: (value) => setLegacyMacDisplay(ffi, value == true),
             child: const Text('BetterDisplay Pro'),
             ffi: ffi,
           ),

@@ -15,6 +15,7 @@ import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../../desktop/widgets/popup_menu.dart';
+import '../../desktop/widgets/mac_display_dialog.dart';
 import 'dart:math' as math;
 
 typedef PopupMenuEntryBuilder = Future<List<mod_menu.PopupMenuEntry<String>>>
@@ -597,6 +598,14 @@ abstract class BasePeerCard extends StatelessWidget {
       menuItems.add(_rdpAction(context, peer.id));
     }
     menuItems.add(MenuEntryDivider<String>());
+    if (isMacOS && peer.platform == kPeerPlatformMacOS) {
+      menuItems.add(MenuEntryButton<String>(
+        childBuilder: (style) => Text('远程显示器…', style: style),
+        proc: () => showMacDisplaySettings(context, peer.id),
+        padding: menuPadding,
+        dismissOnClicked: true,
+      ));
+    }
     menuItems.add(_requestApprovalAction(context));
     // menuItems.add(await _openNewConnInOptAction(peer.id));
     if (!isWeb) {

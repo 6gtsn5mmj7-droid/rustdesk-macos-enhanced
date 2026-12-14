@@ -269,6 +269,8 @@ pub struct ConnInner {
     id: i32,
     tx: Option<Sender>,
     tx_video: Option<Sender>,
+    #[cfg(target_os = "macos")]
+    pub(super) mac_display_points: bool,
 }
 
 struct InputMouse {
@@ -503,7 +505,13 @@ pub struct Connection<'a> {
 
 impl ConnInner {
     pub fn new(id: i32, tx: Option<Sender>, tx_video: Option<Sender>) -> Self {
-        Self { id, tx, tx_video }
+        Self {
+            id,
+            tx,
+            tx_video,
+            #[cfg(target_os = "macos")]
+            mac_display_points: false,
+        }
     }
 }
 
@@ -625,6 +633,8 @@ impl Connection<'_> {
                 id,
                 tx: Some(tx),
                 tx_video: Some(tx_video),
+                #[cfg(target_os = "macos")]
+                mac_display_points: false,
             },
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
@@ -1190,7 +1200,9 @@ impl Connection<'_> {
                         Some(message::Union::PeerInfo(_pi)) => {
                             conn.refresh_video_display(None);
                             #[cfg(target_os = "macos")]
-                            conn.retina.set_displays(&_pi.displays);
+                            if !conn.inner.mac_display_points {
+                                conn.retina.set_displays(&_pi.displays);
+                            }
                         }
                         Some(message::Union::CursorPosition(pos)) => {
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2100,6 +2112,7 @@ impl Connection<'_> {
         #[cfg(target_os = "macos")]
         {
             platform_additions.insert("better_display".into(), json!(true));
+            platform_additions.insert("mac_display_v1".into(), json!(true));
             platform_additions.insert(
                 "supported_privacy_mode_impl".into(),
                 json!(privacy_mode::get_supported_privacy_mode_impl()),
@@ -2302,7 +2315,12 @@ impl Connection<'_> {
                     // But the displays may be updated later, before creating the video capturer.
                     #[cfg(target_os = "macos")]
                     {
-                        self.retina.set_displays(&displays);
+                        // A points-aware peer already sends and renders global Quartz coordinates.
+                        // Leave the legacy single-monitor pixel conversion table empty for it.
+                        self.inner.mac_display_points = pi.mac_display_points;
+                        if !self.inner.mac_display_points {
+                            self.retina.set_displays(&displays);
+                        }
                     }
                     // A separate primary lookup here could race with display hot-plug.
                     self.display_idx = primary_display_idx;
@@ -3060,7 +3078,19 @@ impl Connection<'_> {
             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
             if let Some(misc::Union::CloseReason(s)) = &misc.union {
                 log::info!("receive close reason: {}", s);
-                self.on_close("Peer close", true).await;
+                let reason = "Peer close";
+                #[cfg(target_os = "macos")]
+                let reason = if s == "kcp"
+                    && self
+                        .better_display
+                        .as_ref()
+                        .is_some_and(|lease| lease.dynamic())
+                {
+                    "KCP disconnected"
+                } else {
+                    reason
+                };
+                self.on_close(reason, true).await;
                 raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
                 return false;
             }
@@ -4079,6 +4109,21 @@ impl Connection<'_> {
                     _ => {}
                 },
                 Some(message::Union::Misc(misc)) => match misc.union {
+                    #[cfg(target_os = "macos")]
+                    Some(misc::Union::MacDisplayUpdateV1(request)) => {
+                        if self.authed_conn_type() == Some(AuthConnType::Remote)
+                            && self.peer_keyboard_enabled()
+                        {
+                            if let Some(reply) = crate::platform::better_display::update(
+                                &mut self.better_display,
+                                &request,
+                            )
+                            .await
+                            {
+                                self.send(reply).await;
+                            }
+                        }
+                    }
                     Some(misc::Union::SwitchDisplay(s)) => {
                         self.handle_switch_display(s).await;
                     }
@@ -5600,7 +5645,23 @@ impl Connection<'_> {
             lock_screen().await;
         }
         #[cfg(target_os = "macos")]
-        drop(self.better_display.take()); // EOF allows a short reconnect grace on unlocked closes.
+        if let Some(lease) = self.better_display.take() {
+            // An explicit goodbye can restore immediately. A lost transport uses the agent's grace.
+            if lease.dynamic()
+                && matches!(
+                    reason,
+                    "Peer close"
+                        | "connection manager"
+                        | "connection manager window closed"
+                        | "web console"
+                        | "auto disconnect"
+                        | "switch sides"
+                        | "stop service"
+                )
+            {
+                lease.release().await;
+            }
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let data = if self.chat_unanswered || self.file_transferred && cfg!(feature = "flutter") {
             ipc::Data::Disconnected
