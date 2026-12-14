@@ -45,6 +45,15 @@ final class Client {
     var dynamic = false
     var deadline = now() + 2
     init(_ fd: Int32) { self.fd = fd }
+
+    // A request can sit in the accept queue while the previous desktop is
+    // being restored. Do not switch screens for a receiver that gave up.
+    var awaitingReply: Bool {
+        var byte: UInt8 = 0
+        let result = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+        return result < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)
+    }
+
     deinit { close(fd) }
 }
 
@@ -125,9 +134,11 @@ final class Agent {
                       !dynamic.pending, profile.dynamicOnly != true,
                       !checkAutoSwitch || profile.autoSwitch == true
                 else { remove(client); return }
-                let id = try displays.acquire(DisplayLayout(virtualTag: profile.virtualTag, physicalTag: profile.physicalTag,
-                                                           disconnectPhysical: settings.disconnectPhysical,
-                                                           resolution: header & 0x80 == 0 ? "1728x1080" : nil))
+                guard client.awaitingReply else { remove(client); return }
+                let layout = DisplayLayout(virtualTag: profile.virtualTag, physicalTag: profile.physicalTag,
+                                           disconnectPhysical: settings.disconnectPhysical,
+                                           resolution: header & 0x80 == 0 ? "1728x1080" : nil)
+                let id = try displays.acquire(layout) { inConsoleSession() && client.awaitingReply }
                 client.active = true
                 client.deadline = now() + 36
                 var reply = id.bigEndian
