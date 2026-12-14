@@ -277,7 +277,7 @@ final class DynamicDisplays {
                   inConsoleSession() else { throw DisplayError("Cannot verify physical fallback") }
             state.reconnect = managed
             try state.save(journal)
-            try managed.setConnected(false, until: end)
+            try managed.setConnected(false, until: end, dynamic: true)
             try arrange(request, until: end)
         }
         disconnected = turnOff
@@ -326,9 +326,9 @@ final class DynamicDisplays {
         current = nil
         owner = nil
         let state = try JSONDecoder().decode(DynamicJournal.self, from: Data(contentsOf: journal))
-        let end = now() + 6
+        let end = now() + 8.5
         if let screen = state.reconnect {
-            do { try screen.setConnected(true, until: end) }
+            do { try screen.setConnected(true, until: end, dynamic: true) }
             catch {
                 if let fallback = state.original.compactMap({ $0.id }).first {
                     _ = makePrimary(fallback)

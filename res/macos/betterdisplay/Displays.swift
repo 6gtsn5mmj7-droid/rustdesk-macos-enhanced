@@ -139,9 +139,17 @@ struct Physical: Codable {
 
     var selector: [String] { ["-type=Display", "-objectType=display", "-UUID=\(uuid)"] }
 
-    func setConnected(_ connected: Bool, until end: Double) throws {
+    func setConnected(_ connected: Bool, until end: Double, dynamic: Bool = false) throws {
         let value = connected ? "on" : "off"
-        _ = try bd(["set"] + selector + ["-connected=\(value)"], until: end)
+        let args = ["set"] + selector + ["-connected=\(value)"]
+        do {
+            _ = try bd(args, until: dynamic ? end - 0.6 : end, commandLimit: dynamic ? 5 : 3.5)
+        } catch {
+            // A CLI timeout does not cancel a request already sent to the app.
+            // Never repeat a disconnect. Check both observers before accepting it.
+            guard dynamic, now() < end, (activeID != nil) == connected else { throw error }
+            NSLog("BetterDisplay: verifying physical state after %@", String(describing: error))
+        }
         repeat {
             if (activeID != nil) == connected,
                (try? bd(["get"] + selector + ["-connected"], until: end)) == value { return }
@@ -187,7 +195,7 @@ func now() -> Double {
 
 let betterDisplay = URL(fileURLWithPath: "/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay")
 
-func bd(_ args: [String], until deadline: Double) throws -> String {
+func bd(_ args: [String], until deadline: Double, commandLimit: Double = 3.5) throws -> String {
     guard now() < deadline else { throw DisplayError("Display operation timed out") }
     let process = Process()
     let pipe = Pipe()
@@ -199,7 +207,7 @@ func bd(_ args: [String], until deadline: Double) throws -> String {
     try process.run()
     // On wake both the change and its readback can block past the first display notification.
     // Keep a shared deadline so slow CLI calls cannot each extend the login.
-    let end = min(deadline, now() + 3.5)
+    let end = min(deadline, now() + commandLimit)
     while process.isRunning && now() < end { usleep(15_000) }
     if process.isRunning {
         kill(process.processIdentifier, SIGKILL)
