@@ -280,6 +280,18 @@ final class DynamicDisplays {
         }
     }
 
+    // If the operator replaced the only original display, the old UUID will
+    // never return. This is safe only when we did not disconnect a port.
+    private func replacementPrimary() -> CGDirectDisplayID? {
+        var count: UInt32 = 0
+        var active = [CGDirectDisplayID](repeating: 0, count: 16)
+        guard CGGetActiveDisplayList(UInt32(active.count), &active, &count) == .success else { return nil }
+        return active.prefix(Int(count)).first { id in
+            !ids.contains(id) && CGDisplayIsInMirrorSet(id) == 0 &&
+                !(CGDisplayVendorNumber(id) == 0x756e6b6e && CGDisplayModelNumber(id) == 0x76697274)
+        }
+    }
+
     func restore() throws {
         guard pending else { return }
         current = nil
@@ -300,22 +312,21 @@ final class DynamicDisplays {
         let originals = state.original.compactMap { screen in
             screen.id.map { Placement(id: $0, x: screen.x, y: screen.y) }
         }
-        guard let first = originals.first else { throw DisplayError("Waiting for the original displays to return") }
-        if let primary = state.original.first?.id, CGMainDisplayID() != primary {
-            guard makePrimary(primary) else { throw DisplayError("Cannot restore original primary") }
-        } else if state.original.first?.id == nil {
-            guard makePrimary(first.id) else { throw DisplayError("Cannot restore fallback display") }
-        }
+        guard let first = originals.first?.id ?? (state.reconnect == nil ? replacementPrimary() : nil)
+        else { throw DisplayError("Waiting for the original displays to return") }
+        guard makePrimary(first) else { throw DisplayError("Cannot restore original primary") }
         let old = ids
         screens.removeAll()
         while old.contains(where: { CGDisplayIsOnline($0) > 0 }) && now() < end { usleep(40_000) }
-        guard !old.contains(where: { CGDisplayIsOnline($0) > 0 }), CGDisplayIsActive(first.id) > 0
+        guard !old.contains(where: { CGDisplayIsOnline($0) > 0 }), CGDisplayIsActive(first) > 0
         else { throw DisplayError("Waiting for virtual display removal") }
         if originals.count == state.original.count {
             try Placement.apply(originals, until: end)
         }
-        guard CGMainDisplayID() == first.id else { throw DisplayError("Physical primary changed during recovery") }
-        movePointerIfNeeded(to: first.id, physical: state.original.map { Physical(tag: 0, uuid: $0.uuid) })
+        guard CGMainDisplayID() == first else { throw DisplayError("Physical primary changed during recovery") }
+        if !originals.isEmpty {
+            movePointerIfNeeded(to: first, physical: state.original.map { Physical(tag: 0, uuid: $0.uuid) })
+        }
         try FileManager.default.removeItem(at: journal)
         original.removeAll()
         invalid = false

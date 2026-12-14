@@ -1,7 +1,12 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:flutter_hbb/models/model.dart' show FFI, FfiModel;
+import 'package:flutter_hbb/models/model.dart'
+    show FFI, FfiModel, CanvasModel, CursorModel;
+import 'package:flutter_hbb/models/input_model.dart' show InputModel;
+import 'package:flutter_hbb/models/platform_model.dart' show platformFFI;
+import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
+import 'package:get/get.dart' show BoolExtension;
 import 'package:flutter_hbb/consts.dart' show kAllDisplayValue;
 import 'package:uuid/uuid.dart';
 import 'package:flutter_hbb/models/mac_display_plan.dart';
@@ -9,13 +14,49 @@ import 'package:flutter_hbb/desktop/widgets/mac_display_dialog.dart';
 
 const area = Size(1728, 1080);
 
+class _Frames extends Fake implements RustdeskImpl {
+  final sizes = <int, Size>{};
+
+  @override
+  Future<void> sessionSetSize(
+      {required UuidValue sessionId,
+      required int display,
+      required int width,
+      required int height,
+      dynamic hint}) async {
+    sizes[display] = Size(width.toDouble(), height.toDouble());
+  }
+}
+
+class _Canvas extends Fake implements CanvasModel {
+  @override
+  void resetOffset() {}
+  @override
+  Future<void> updateViewStyle({refreshMousePos = true, notify = true}) async {}
+}
+
+class _Input extends Fake implements InputModel {
+  @override
+  final relativeMouseMode = false.obs;
+}
+
 class _Window extends Fake implements FFI {
+  @override
+  late final cursorModel = CursorModel(WeakReference(this));
+  @override
+  final canvasModel = _Canvas();
+  @override
+  final inputModel = _Input();
   @override
   final sessionId = UuidValue('00000000-0000-0000-0000-000000000000');
 }
 
 void main() {
-  test('mixed Retina windows occupy disjoint logical desktop rectangles', () {
+  test(
+      'mixed Retina windows update textures even when logical bounds do not change',
+      () async {
+    final frames = _Frames();
+    platformFFI.setBindingForTesting(frames);
     final window = _Window();
     final model = FfiModel(WeakReference(window));
     model.pi.platform = 'Mac OS';
@@ -42,6 +83,19 @@ void main() {
     expect(model.displaysRect(), const Rect.fromLTWH(1728, 0, 1440, 900));
     model.pi.currentDisplay = kAllDisplayValue;
     expect(model.displaysRect(), const Rect.fromLTWH(0, 0, 3168, 1080));
+    await model.updateCurDisplay(window.sessionId);
+    expect(frames.sizes[0], const Size(3456, 2160));
+    model.pi.displays[0] = model.evtToDisplay({
+      'x': 0,
+      'y': 0,
+      'width': 1728,
+      'height': 1080,
+      'scaled_width': 1728,
+    });
+    expect(model.displaysRect(), const Rect.fromLTWH(0, 0, 3168, 1080));
+    await model.updateCurDisplay(window.sessionId);
+    expect(frames.sizes[0], area);
+    expect(frames.sizes[1], const Size(1440, 900));
     model.pi.displays[1].x = 0;
     model.pi.displays[1].y = 1080;
     expect(model.displaysRect(), const Rect.fromLTWH(0, 0, 1728, 1980));
@@ -93,6 +147,9 @@ void main() {
     };
     session.start(info, saved, area, messages.add);
     expect(session.orderedIndices([88, 7, 93]), [0, 2]);
+    expect(session.reconnectedIndex(1, 21, [88, 7, 93]), 2);
+    expect(session.reconnectedIndex(-1, 7, [88, 7, 93]), 1);
+    expect(session.reconnectedIndex(1, 21, [88, 7]), isNull);
     expect(session.owns(7), isFalse);
     expect(session.lostAll([88, 7]), isFalse);
     expect(session.lostAll([7]), isTrue);

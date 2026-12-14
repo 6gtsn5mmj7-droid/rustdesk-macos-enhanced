@@ -872,6 +872,11 @@ class FfiModel with ChangeNotifier {
     if (newRect == null) {
       return;
     }
+    // In point coordinates a Retina toggle changes texture dimensions even
+    // when all logical bounds remain identical.
+    if (macDisplayPoints && newRect == _rect) {
+      _updateSessionWidthHeight(sessionId);
+    }
     if (newRect != _rect) {
       if (newRect.left != _rect?.left || newRect.top != _rect?.top) {
         parent.target?.cursorModel.updateDisplayOrigin(
@@ -931,7 +936,8 @@ class FfiModel with ChangeNotifier {
     newDisplay._scale = _pi.scaleOfDisplay(display);
     _pi.displays[display] = newDisplay;
 
-    if (!_pi.isSupportMultiUiSession || _pi.currentDisplay == display) {
+    if (!_pi.isSupportMultiUiSession || _pi.currentDisplay == display ||
+        (macDisplayPoints && _pi.currentDisplay == kAllDisplayValue)) {
       updateCurDisplay(sessionId);
     }
 
@@ -1465,6 +1471,10 @@ class FfiModel with ChangeNotifier {
     macDisplayPoints = _macRemoteDesktop && evt['mac_display_points'] == 'true';
     _pi.sasEnabled = evt['sas_enabled'] == 'true';
     final currentDisplay = int.parse(evt['current_display']);
+    final previousMonitor = _isMonitorWindow && macDisplays.active
+        ? _pi.tryGetDisplayIfNotAllDisplay()?.macDisplayId
+        : null;
+    final previousSlot = previousMonitor == null ? -1 : macDisplays.ids.indexOf(previousMonitor);
     if (_pi.primaryDisplay == kInvalidDisplayIndex) {
       _pi.primaryDisplay = currentDisplay;
     }
@@ -1545,7 +1555,17 @@ class FfiModel with ChangeNotifier {
       }
       final linkedId = int.tryParse(evt['better_display_id']?.toString() ?? '');
       if (macDisplays.active && _isMonitorWindow) {
-        last = _pi.currentDisplay;
+        // A new transport starts with just the primary stream. Reuse this
+        // window, looking up the new monitor by lease slot rather than index.
+        if (!isCache && previousMonitor != null && parent.target != null) {
+          final target = macDisplays.reconnectedIndex(previousSlot, previousMonitor,
+              _pi.displays.map((d) => d.macDisplayId).toList());
+          if (target != null) {
+            openMonitorInTheSameTab(target, parent.target!, _pi,
+                recordSelection: false, updateCursorPos: false);
+          }
+        }
+        last = currentDisplay;
       } else if (_macRemoteDesktop && linkedId != null && linkedId > 0 &&
           !isCache && _pi.tryGetDisplayIfNotAllDisplay(display: currentDisplay)?.macDisplayId == linkedId) {
         last = currentDisplay;

@@ -308,6 +308,13 @@ class MacDisplaySession {
 
   void retryOnNextChange() => _lastRequest = null;
 
+  int? reconnectedIndex(int previousSlot, int previousId, List<int?> displays) {
+    if (!active || previousSlot >= ids.length) return null;
+    final id = previousSlot < 0 ? previousId : ids[previousSlot];
+    final index = displays.indexOf(id);
+    return index < 0 || index != displays.lastIndexOf(id) ? null : index;
+  }
+
   List<int> orderedIndices(List<int?> displays) {
     if (!active) return const [];
     final indexes = ids.map((id) => displays.indexOf(id)).toList();
