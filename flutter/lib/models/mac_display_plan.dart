@@ -128,6 +128,7 @@ class MacDisplayPlan {
   bool disconnect;
   bool followWindow;
   bool hdr;
+  bool hdrVideo;
 
   MacDisplayPlan({
     this.mode = MacScreenMode.preset,
@@ -136,6 +137,7 @@ class MacDisplayPlan {
     this.disconnect = true,
     this.followWindow = true,
     this.hdr = false,
+    this.hdrVideo = false,
   }) : screens = screens ?? [MacScreenChoice()];
 
   bool get dynamicMode => mode == MacScreenMode.dynamic;
@@ -164,6 +166,7 @@ class MacDisplayPlan {
         'request': request(area),
         'screens': screens.map((s) => s.toJson()).toList(),
         'hdr': hdr,
+        'hdrVideo': hdrVideo,
         'followWindow': followWindow,
         'vertical': vertical,
         'disconnect': disconnect,
@@ -180,6 +183,7 @@ class MacDisplayPlan {
           screens.isEmpty ||
           screens.length > 3 ||
           (data.containsKey('hdr') && data['hdr'] is! bool) ||
+          (data.containsKey('hdrVideo') && data['hdrVideo'] is! bool) ||
           data['followWindow'] is! bool ||
           data['vertical'] is! bool ||
           data['disconnect'] is! bool ||
@@ -198,6 +202,7 @@ class MacDisplayPlan {
         disconnect: data['disconnect'],
         followWindow: data['followWindow'],
         hdr: data['hdr'] == true,
+        hdrVideo: data['hdrVideo'] == true,
       );
     } on FormatException {
       return null;

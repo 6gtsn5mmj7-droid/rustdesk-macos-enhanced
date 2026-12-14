@@ -2972,6 +2972,8 @@ impl<T: InvokeUiSession> Remote<T> {
             decode_fps,
             self.chroma.clone(),
             discard_queue,
+            #[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+            frame_count.clone(),
             move |display: usize,
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,

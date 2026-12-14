@@ -94,6 +94,8 @@ use crate::ui_session_interface::SessionPermissionConfig;
 pub use super::lang::*;
 
 mod login_method;
+#[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+mod mac_hdr;
 
 #[cfg(not(target_os = "linux"))]
 mod audio_playback;
@@ -2878,6 +2880,8 @@ pub struct LoginConfigHandler {
     pub custom_fps: Arc<Mutex<Option<usize>>>,
     pub adapter_luid: Option<i64>,
     pub mark_unsupported: Vec<CodecFormat>,
+    #[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+    pub(crate) mac_hdr_failed: bool,
     pub selected_windows_session_id: Option<u32>,
     pub peer_info: Option<PeerInfo>,
     password_source: PasswordSource, // where the sent password comes from
@@ -3441,12 +3445,18 @@ impl LoginConfigHandler {
     }
 
     pub fn get_supported_decoding(&self) -> SupportedDecoding {
-        Decoder::supported_decodings(
+        #[allow(unused_mut)]
+        let mut decoding = Decoder::supported_decodings(
             Some(&self.id),
             use_texture_render(),
             self.adapter_luid,
             &self.mark_unsupported,
-        )
+        );
+        #[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+        {
+            decoding.mac_hdr_pq = self.wants_mac_hdr();
+        }
+        decoding
     }
 
     /// Parse the image quality option.
@@ -3933,12 +3943,7 @@ impl LoginConfigHandler {
     }
 
     pub fn update_supported_decodings(&self) -> Message {
-        let decoding = scrap::codec::Decoder::supported_decodings(
-            Some(&self.id),
-            use_texture_render(),
-            self.adapter_luid,
-            &self.mark_unsupported,
-        );
+        let decoding = self.get_supported_decoding();
         let mut misc = Misc::new();
         misc.set_option(OptionMessage {
             supported_decoding: hbb_common::protobuf::MessageField::some(decoding),
@@ -4031,6 +4036,8 @@ pub fn start_video_thread<F, T>(
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
+    #[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+    hdr_frame_count: Arc<RwLock<usize>>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
@@ -4039,12 +4046,16 @@ pub fn start_video_thread<F, T>(
     let mut video_callback = video_callback;
     let mut last_chroma = None;
     let is_view_camera = session.is_view_camera();
+    #[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+    let hdr_round = session.reconnect_count.load(std::sync::atomic::Ordering::SeqCst);
 
     std::thread::spawn(move || {
         #[cfg(windows)]
         sync_cpu_usage();
         get_hwcodec_config();
         let mut video_handler = None;
+        #[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+        let mut hdr = mac_hdr::Playback::new(hdr_round);
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
@@ -4074,6 +4085,28 @@ pub fn start_video_thread<F, T>(
                         };
                         let display = vf.display as usize;
                         let start = std::time::Instant::now();
+                        #[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+                        if vf.mac_hdr_pq {
+                            let changed = video_handler.take().is_some();
+                            if hdr.play(&session, &vf) {
+                                *hdr_frame_count.write().unwrap() += 1;
+                                if last_chroma != Some(Chroma::I420) {
+                                    last_chroma = Some(Chroma::I420);
+                                    *chroma.write().unwrap() = last_chroma;
+                                }
+                                fps_calculate(
+                                    &mut skip_beginning,
+                                    &fps,
+                                    changed,
+                                    start.elapsed(),
+                                    &mut count,
+                                    &mut duration,
+                                );
+                            }
+                            continue;
+                        } else {
+                            hdr.clear(&session, display);
+                        }
                         let format = CodecFormat::from(&vf);
                         if video_handler.is_none() {
                             let mut handler = VideoHandler::new(format, display);

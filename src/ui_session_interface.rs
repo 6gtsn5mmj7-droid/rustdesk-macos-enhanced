@@ -399,6 +399,19 @@ impl<T: InvokeUiSession> Session<T> {
             }
             return;
         }
+        #[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+        if k == "mac-display-v1" {
+            use crate::platform::hdr::requested;
+            let mut lc = self.lc.write().unwrap();
+            let changed = requested(&v) != requested(&lc.get_ui_flutter(&k));
+            lc.save_ui_flutter(k, v);
+            if changed {
+                lc.mac_hdr_failed = false;
+                drop(lc);
+                self.update_supported_decodings();
+            }
+            return;
+        }
         self.lc.write().unwrap().save_ui_flutter(k, v);
     }
 
@@ -1354,6 +1367,10 @@ impl<T: InvokeUiSession> Session<T> {
         }
         self.lc.write().unwrap().peer_info = None;
         self.reconnect_count.fetch_add(1, Ordering::SeqCst);
+        #[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+        {
+            self.lc.write().unwrap().mac_hdr_failed = false;
+        }
         let mut lock = self.thread.lock().unwrap();
         // No need to join the previous thread, because it will exit automatically.
         // And the previous thread will not change important states.
@@ -1759,6 +1776,8 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn update_block_input_state(&self, on: bool);
     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64);
     fn adapt_size(&self);
+    #[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+    fn on_mac_hdr(&self, _display: usize, _token: &str) {}
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb);
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool);
     #[cfg(any(target_os = "android", target_os = "ios"))]

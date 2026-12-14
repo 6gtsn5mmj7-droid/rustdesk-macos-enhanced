@@ -65,6 +65,8 @@ use std::{
 pub const OPTION_REFRESH: &'static str = "refresh";
 
 mod static_refresh;
+#[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+mod mac_hdr;
 
 #[cfg(windows)]
 const DXGI_RECOVERY_LIMIT: usize = 3;
@@ -629,6 +631,19 @@ fn run(vs: VideoService) -> ResultType<()> {
     #[cfg(windows)]
     let dxgi_recovery_state = vs.dxgi_recovery_state.clone();
     let sp = vs.sp;
+    #[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+    let hdr_target = mac_hdr::target(vs.source, display_idx);
+    #[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+    if let Some(target) = hdr_target {
+        match mac_hdr::run(&sp, display_idx, target) {
+            Ok(()) => return Ok(()),
+            Err(e) => hbb_common::throttled_log!(
+                Duration::from_secs(30),
+                warn,
+                "HDR unavailable, using SDR: {e}"
+            ),
+        }
+    }
     let mut c = get_capturer(vs.source, display_idx, last_portable_service_running)?;
     #[cfg(windows)]
     // ACCESS_LOST marks the next successful capturer creation as a recovery. This timestamp is
@@ -809,6 +824,10 @@ fn run(vs: VideoService) -> ResultType<()> {
             // This check may be redundant, but it is better to be safe.
             // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
             try_broadcast_display_changed(&sp, display_idx, &c, false)?;
+            #[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+            if mac_hdr::target(vs.source, display_idx) != hdr_target {
+                return Ok(());
+            }
         }
 
         frame_controller.reset();

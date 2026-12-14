@@ -400,6 +400,21 @@ impl Encoder {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn mac_hdr_requested() -> bool {
+        let peers = PEER_DECODINGS.lock().unwrap();
+        // The saved 4:4:4 preference only applies to SDR VP9/AV1. It isn't
+        // exposed by the toolbar when using HEVC.
+        !peers.is_empty()
+            && peers.values().all(|p| {
+                p.mac_hdr_pq
+                    && matches!(
+                        p.prefer.enum_value(),
+                        Ok(PreferCodec::Auto | PreferCodec::H265)
+                    )
+            })
+    }
+
     pub fn use_i444(config: &EncoderCfg) -> bool {
         let decodings = PEER_DECODINGS.lock().unwrap().clone();
         let prefer_i444 = decodings

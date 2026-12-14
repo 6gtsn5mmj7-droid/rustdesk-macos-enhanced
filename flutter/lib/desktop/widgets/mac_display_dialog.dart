@@ -52,6 +52,10 @@ Future<void> showMacDisplaySettings(
       screen: screen,
       canvas: ffi?.inputModel.imageWidgetSize,
       session: ffi?.ffiModel.macDisplays,
+      video: ffi?.imageModel,
+      display: ffi?.ffiModel.pi.currentDisplay,
+      supportsVideo: ffi == null ||
+          ffi.ffiModel.pi.platformAdditions['mac_hdr_video'] == true,
       supportsHDR: ffi == null ||
           ffi.ffiModel.pi.platformAdditions['mac_virtual_hdr_supported'] ==
               true,
@@ -81,6 +85,9 @@ class MacDisplayDialog extends StatefulWidget {
   final Size? canvas;
   final MacDisplaySession? session;
   final bool supportsHDR;
+  final bool supportsVideo;
+  final ImageModel? video;
+  final int? display;
 
   const MacDisplayDialog({
     super.key,
@@ -89,6 +96,9 @@ class MacDisplayDialog extends StatefulWidget {
     this.canvas,
     this.session,
     this.supportsHDR = true,
+    this.supportsVideo = true,
+    this.video,
+    this.display,
   });
 
   @override
@@ -224,10 +234,64 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
     );
   }
 
-  List<Widget> dynamicOptions() {
-    final count = plan.screens.length;
+  List<Widget> videoOptions() {
+    final model = widget.video;
+    final display = widget.display;
     final active = widget.session;
     final supported = widget.supportsHDR && active?.hdrUnavailable != true;
+    return [
+      const Divider(height: 22),
+      toggle(
+        'HDR 视频传输',
+        plan.hdrVideo,
+        widget.supportsVideo || plan.hdrVideo
+            ? (v) => setState(() => plan.hdrVideo = v)
+            : null,
+      ),
+      if (model != null && display != null)
+        ListenableBuilder(
+          listenable: model,
+          builder: (_, __) {
+            final active = model.macHDR(display) != null;
+            return Text(
+              display < 0
+                  ? '单独选择一块屏幕可查看传输状态。'
+                  : active
+                      ? '当前视频 · HDR · 10 位 HEVC · BT.2020 / PQ'
+                      : '当前视频 · SDR',
+              style: hint.copyWith(color: active ? colors.primary : null),
+            );
+          },
+        ),
+      if (plan.dynamicMode) ...[
+        toggle(
+          '虚拟屏 HDR（实验性）',
+          plan.hdr,
+          supported || plan.hdr ? (v) => setState(() => plan.hdr = v) : null,
+        ),
+        if (active != null && active.active)
+          Text(active.hdrActive ? '当前虚拟屏已启用 HDR' : '当前虚拟屏使用 SDR',
+              style: hint.copyWith(
+                  color: active.hdrActive ? colors.primary : null)),
+      ],
+      Text(videoHint(supported), style: hint),
+    ];
+  }
+
+  String videoHint(bool virtualHDR) {
+    if (!widget.supportsVideo) {
+      return '远端不支持 HDR 视频传输，需将两端升级到 Enhanced.11 或更新版本。';
+    }
+    if (plan.dynamicMode) {
+      if (!virtualHDR) return '当前连接不支持虚拟屏 HDR，请升级远端显示助手后重连。';
+      if (plan.hdrVideo && !plan.hdr) return '请同时开启虚拟屏 HDR，否则动态屏仍传输 SDR 画面。';
+      if (!plan.hdrVideo && plan.hdr) return '仅开启远端虚拟屏的 HDR，视频仍按 SDR 传输。';
+    }
+    return '两端需 Apple 芯片、macOS 15 及以上和 Enhanced.11。开启硬件编解码，编码选自动或 H.265。录屏时使用 SDR。';
+  }
+
+  List<Widget> dynamicOptions() {
+    final count = plan.screens.length;
     final logical = choice.logical(area), pixels = choice.pixels(area);
     return [
       const Divider(height: 22),
@@ -366,20 +430,6 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
         (v) => setState(() => plan.disconnect = v),
       ),
       Text('虚拟屏就绪后断开远端所有在线物理屏。需要远端助手允许及 BetterDisplay 支持。', style: hint),
-      toggle(
-        '虚拟屏 HDR（实验性）',
-        plan.hdr,
-        supported || plan.hdr ? (v) => setState(() => plan.hdr = v) : null,
-      ),
-      if (active != null && active.active)
-        Text(active.hdrActive ? '当前虚拟屏已启用 HDR' : '当前虚拟屏使用 SDR',
-            style:
-                hint.copyWith(color: active.hdrActive ? colors.primary : null)),
-      Text(
-          supported
-              ? '应用于本次创建的所有虚拟屏。远程视频仍按 SDR 传输。'
-              : '此连接未提供 HDR，请在远端升级应用和显示助手后重连。',
-          style: hint),
       if (count > 1) Text('多屏同时采集时，旧客户端接入可能将画质降至 1×。', style: hint),
       if (!plan.withinBudget(area))
         Text(
@@ -393,7 +443,7 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
     final session = widget.session;
     if (session == null) {
       return plan.dynamicMode && plan.hdr
-          ? '下次连接时生效。HDR 需要远端 Enhanced.10 和显示助手 Agent.14。'
+          ? '下次连接时生效。虚拟屏 HDR 需要远端显示助手 Agent.14 或更新版本。'
           : '下次连接时生效，动态屏需要远端 Enhanced.8 和显示助手 Agent.12。';
     }
     if (session.canApply(plan)) {
@@ -401,7 +451,7 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
           ? '本次会话可调整尺寸、缩放、Retina、HDR、刷新率和排列。'
           : '本次会话可调整尺寸、缩放、Retina、刷新率和排列。';
     }
-    return '保存到此设备，下次连接时生效。';
+    return '视频传输设置可立即应用，屏幕方案下次连接时生效。';
   }
 
   @override
@@ -412,7 +462,7 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
       insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 500, maxHeight: 750),
+        constraints: const BoxConstraints(maxWidth: 500, maxHeight: 810),
         child: Padding(
           padding: const EdgeInsets.fromLTRB(22, 18, 22, 14),
           child: Column(
@@ -453,6 +503,7 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
                       ),
                       const SizedBox(height: 6),
                       Text(modes[plan.mode]!.last, style: hint),
+                      ...videoOptions(),
                       if (plan.dynamicMode) ...dynamicOptions(),
                     ],
                   ),

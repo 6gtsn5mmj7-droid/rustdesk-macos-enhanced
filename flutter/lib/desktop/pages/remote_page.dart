@@ -4,6 +4,7 @@ import '../widgets/privacy_mode_notice.dart';
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
 import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:get/get.dart';
@@ -1216,6 +1217,8 @@ class _ImagePaintState extends State<ImagePaint> {
   @override
   Widget build(BuildContext context) {
     final m = Provider.of<ImageModel>(context);
+    final macHDR =
+        isMacOS && m.macHDR(widget.ffi.ffiModel.pi.currentDisplay) != null;
     var c = Provider.of<CanvasModel>(context);
     final s = c.scale;
     // Read the live DPR while the canvas's post-frame update is pending.
@@ -1264,7 +1267,7 @@ class _ImagePaintState extends State<ImagePaint> {
       final paintHeight = c.getDisplayHeight() * s;
       final paintSize = Size(paintWidth, paintHeight);
       final paintWidget =
-          m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
+          macHDR || m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
               ? _BuildPaintTextureRender(
                   c, s, Offset.zero, paintSize, isViewOriginal())
               : _buildScrollbarNonTextureRender(m, paintSize, s);
@@ -1286,7 +1289,7 @@ class _ImagePaintState extends State<ImagePaint> {
     } else {
       if (c.size.width > 0 && c.size.height > 0) {
         final paintWidget =
-            m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
+            macHDR || m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
                 ? _BuildPaintTextureRender(
                     c,
                     s,
@@ -1403,8 +1406,9 @@ class _ImagePaintState extends State<ImagePaint> {
     final logical = ffiModel.pi.useLogicalDisplaySize;
     final curDisplay = ffiModel.pi.currentDisplay;
     for (var i = 0; i < displays.length; i++) {
-      final textureId = widget.ffi.textureModel
-          .getTextureId(curDisplay == kAllDisplayValue ? i : curDisplay);
+      final index = curDisplay == kAllDisplayValue ? i : curDisplay;
+      final textureId = widget.ffi.textureModel.getTextureId(index);
+      final hdrToken = isMacOS ? widget.ffi.imageModel.macHDR(index) : null;
       if (true) {
         // both "textureId.value != -1" and "true" seems ok
         final sizeScale = logical ? s / displays[i].scale : s;
@@ -1414,11 +1418,26 @@ class _ImagePaintState extends State<ImagePaint> {
           width: displays[i].width * sizeScale,
           height: displays[i].height * sizeScale,
           child: _trackCursorDisplay(
-            Obx(() => Texture(
-                  textureId: textureId.value,
-                  filterQuality:
-                      isViewOriginal ? FilterQuality.none : FilterQuality.low,
-                )),
+            hdrToken != null
+                ? AppKitView(
+                    key: ValueKey(hdrToken),
+                    viewType: 'rustdesk/hdr-pq',
+                    creationParams: hdrToken,
+                    creationParamsCodec: const StringCodec(),
+                    onPlatformViewCreated: (_) {
+                      final binding = WidgetsBinding.instance;
+                      if (!binding.framesEnabled &&
+                          binding.lifecycleState == AppLifecycleState.hidden) {
+                        binding.scheduleForcedFrame();
+                      }
+                    },
+                    hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+                  )
+                : Obx(() => Texture(
+                      textureId: textureId.value,
+                      filterQuality:
+                          isViewOriginal ? FilterQuality.none : FilterQuality.low,
+                    )),
             displays[i],
           ),
         ));

@@ -966,6 +966,15 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+    fn on_mac_hdr(&self, display: usize, token: &str) {
+        self.push_event(
+            "mac_hdr_video",
+            &[("display", display.to_string().as_str()), ("token", token)],
+            &[],
+        );
+    }
+
     fn set_platform_additions(&self, data: &str) {
         self.push_event(
             "sync_platform_additions",

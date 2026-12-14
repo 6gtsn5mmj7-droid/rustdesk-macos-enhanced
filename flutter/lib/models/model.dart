@@ -426,7 +426,23 @@ class FfiModel with ChangeNotifier {
         handleSyncPeerInfo(evt, sessionId, peerId);
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
+      } else if (name == 'mac_hdr_video' && isMacOS) {
+        final ffi = parent.target;
+        final display = int.tryParse(evt['display'] ?? '');
+        final token = evt['token'];
+        if (ffi != null && display != null && token is String) {
+          ffi.imageModel.setMacHDR(display, token);
+          if (token.isNotEmpty &&
+              _pi.isSet.isTrue &&
+              display >= 0 &&
+              display < _pi.displays.length &&
+              (_pi.currentDisplay == display ||
+                  _pi.currentDisplay == kAllDisplayValue)) {
+            await ffi.onEvent2UIRgba();
+          }
+        }
       } else if (name == 'connection_ready') {
+        if (isMacOS) parent.target?.imageModel.clearMacHDR();
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
         resetRestartReconnectState();
@@ -1648,6 +1664,11 @@ class FfiModel with ChangeNotifier {
       }
     }
     _pi.isSet.value = true;
+    // A static HDR desktop can arrive while this window is loading peer data.
+    if (_macRemoteDesktop &&
+        parent.target?.imageModel.hasMacHDR(_pi) == true) {
+      await parent.target?.onEvent2UIRgba();
+    }
     stateGlobal.resetLastResolutionGroupValues(peerId);
 
     if (isDesktop || isWebDesktop) {
@@ -1928,7 +1949,7 @@ class FfiModel with ChangeNotifier {
           macDisplays.hdrActive = hdr;
           cachedPeerData.peerInfo['mac_virtual_hdr'] = hdr.toString();
           if (changed && macDisplays.canUpdate) {
-            showToast(hdr ? '远端虚拟屏 HDR 已开启，视频仍按 SDR 传输。' : '远端虚拟屏已切回 SDR。');
+            showToast(hdr ? '远端虚拟屏 HDR 已开启。' : '远端虚拟屏已切回 SDR。');
           }
         }
         if (macDisplays.canUpdate && updateJson['mac_display_update_failed'] == true) {
@@ -2126,6 +2147,30 @@ class ImageModel with ChangeNotifier {
   late final SessionID sessionId;
 
   bool _useTextureRender = false;
+
+  final _macHDR = <int, String>{};
+
+  String? macHDR(int display) => _macHDR[display];
+
+  bool hasMacHDR(PeerInfo pi) => _macHDR.keys.any((index) =>
+      index >= 0 && index < pi.displays.length &&
+      (pi.currentDisplay == kAllDisplayValue || index == pi.currentDisplay));
+
+  void setMacHDR(int display, String token) {
+    if ((_macHDR[display] ?? '') == token) return;
+    if (token.isEmpty) {
+      _macHDR.remove(display);
+    } else {
+      _macHDR[display] = token;
+    }
+    notifyListeners();
+  }
+
+  void clearMacHDR() {
+    if (_macHDR.isEmpty) return;
+    _macHDR.clear();
+    notifyListeners();
+  }
 
   WeakReference<FFI> parent;
 

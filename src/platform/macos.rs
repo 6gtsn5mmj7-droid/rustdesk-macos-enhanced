@@ -5,6 +5,8 @@
 #[cfg(feature = "flutter")]
 pub(crate) mod remote_session;
 pub(crate) mod better_display;
+#[cfg(all(feature = "flutter", feature = "hwcodec"))]
+pub(crate) mod hdr;
 pub(crate) mod shortcut_input;
 mod update_temp;
 mod verified_dmg;

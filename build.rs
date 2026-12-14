@@ -31,6 +31,20 @@ fn build_mac() {
         println!("cargo:rerun-if-changed={}", left_modifiers);
         println!("cargo:rerun-if-changed={}", shortcuts);
     }
+    #[cfg(all(feature = "flutter", feature = "hwcodec"))]
+    {
+        let dir = "src/platform/macos/hdr";
+        cc::Build::new()
+            .flag("-fobjc-arc")
+            .file(format!("{dir}/capture.m"))
+            .file(format!("{dir}/player.m"))
+            .compile("mac_hdr");
+        println!("cargo:rerun-if-changed={dir}");
+        for framework in ["CoreMedia", "CoreVideo", "VideoToolbox", "Metal", "QuartzCore"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+    }
     b.flag("-std=c++17").file(file).compile("macos");
     println!("cargo:rerun-if-changed={}", file);
 }

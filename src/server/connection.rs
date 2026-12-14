@@ -2114,6 +2114,11 @@ impl Connection<'_> {
             platform_additions.insert("better_display".into(), json!(true));
             platform_additions.insert("mac_display_v1".into(), json!(true));
             platform_additions.insert("mac_virtual_hdr_supported".into(), json!(true));
+            #[cfg(all(feature = "flutter", feature = "hwcodec"))]
+            platform_additions.insert(
+                "mac_hdr_video".into(),
+                json!(crate::platform::hdr::can_capture()),
+            );
             platform_additions.insert(
                 "supported_privacy_mode_impl".into(),
                 json!(privacy_mode::get_supported_privacy_mode_impl()),

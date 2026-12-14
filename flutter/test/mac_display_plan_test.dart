@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/models/model.dart'
-    show FFI, FfiModel, CanvasModel, CursorModel;
+    show FFI, FfiModel, CanvasModel, CursorModel, ImageModel;
 import 'package:flutter_hbb/models/input_model.dart' show InputModel;
 import 'package:flutter_hbb/models/platform_model.dart' show platformFFI;
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
@@ -160,6 +160,54 @@ void main() {
     session.clear();
   });
 
+  test('video opt-in is local and independent of the desktop HDR flag', () {
+    final plan = MacDisplayPlan(mode: MacScreenMode.dynamic, hdr: true);
+    final old = jsonDecode(plan.encode(area)) as Map<String, dynamic>;
+    old.remove('hdrVideo');
+    expect(MacDisplayPlan.decode(jsonEncode(old))!.hdrVideo, false);
+    old['hdrVideo'] = 'true';
+    expect(MacDisplayPlan.decode(jsonEncode(old)), isNull);
+    plan.hdrVideo = true;
+    for (final mode in MacScreenMode.values) {
+      plan.mode = mode;
+      final saved = MacDisplayPlan.decode(plan.encode(area))!;
+      expect(saved.hdrVideo, true);
+      expect(saved.request(area).containsKey('hdrVideo'), false);
+    }
+  });
+
+  testWidgets('the current video is reported only for the decoded screen',
+      (tester) async {
+    final window = _Window();
+    final model = FfiModel(WeakReference(window));
+    final images = ImageModel(WeakReference(window));
+    for (final x in [0, 1440]) {
+      model.pi.displays.add(model.evtToDisplay({
+        'x': x, 'y': 0, 'width': 1440, 'height': 900, 'scaled_width': 1440,
+      }));
+    }
+    model.pi.currentDisplay = 1;
+    images.setMacHDR(0, 'first');
+    expect(images.hasMacHDR(model.pi), false);
+    await tester.pumpWidget(MaterialApp(home: Scaffold(
+      body: MacDisplayDialog(
+        plan: MacDisplayPlan(mode: MacScreenMode.physical, hdrVideo: true),
+        screen: area, video: images, display: 1,
+      ),
+    )));
+    expect(find.text('当前视频 · SDR'), findsOneWidget);
+    images.setMacHDR(1, 'second');
+    await tester.pump();
+    expect(find.textContaining('10 位 HEVC'), findsOneWidget);
+    images.setMacHDR(1, '');
+    await tester.pump();
+    expect(find.text('当前视频 · SDR'), findsOneWidget);
+    model.pi.currentDisplay = kAllDisplayValue;
+    expect(images.hasMacHDR(model.pi), true);
+    images.clearMacHDR();
+    expect(images.hasMacHDR(model.pi), false);
+  });
+
   testWidgets('a refused HDR change does not disable SDR resizing',
       (tester) async {
     final session = MacDisplaySession();
@@ -253,18 +301,26 @@ void main() {
     await choose('1 块');
     await choose('2 块');
     await choose('虚拟屏 2');
+    await tester.ensureVisible(find.text('跟随本机').last);
+    await tester.pumpAndSettle();
     await choose('跟随本机');
     await choose('1440 × 900');
     expect(find.textContaining('2880 × 1800'), findsOneWidget);
-    final hdr = find.byType(Switch).last;
+    final hdr = find.byType(Switch).at(1);
     await tester.ensureVisible(hdr);
     await tester.pumpAndSettle();
     await tester.tap(hdr);
     await tester.pumpAndSettle();
     expect(find.textContaining('视频仍按 SDR 传输'), findsOneWidget);
+    final video = find.byType(Switch).first;
+    await tester.ensureVisible(video);
+    await tester.pumpAndSettle();
+    await tester.tap(video);
+    await tester.pumpAndSettle();
     await choose('保存');
     final stored = MacDisplayPlan.decode(saved!)!;
     expect(stored.hdr, isTrue);
+    expect(stored.hdrVideo, isTrue);
     expect(stored.screens.first.size, isNull);
     expect(stored.screens.last.size, const Size(1440, 900));
   });

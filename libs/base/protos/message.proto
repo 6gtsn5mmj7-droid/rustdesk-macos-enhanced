@@ -33,6 +33,9 @@ message VideoFrame {
     EncodedVideoFrames av1s = 13;
   }
   int32 display = 14;
+  // Opt-in HEVC Main 10, limited 4:2:0 BT.2020/PQ. One h265s access unit,
+  // big-endian 4-byte NAL sizes, VPS/SPS/PPS prefixed on every sync sample.
+  bool mac_hdr_pq = 1001;
 }
 
 message DisplayInfo {
@@ -685,6 +688,7 @@ message SupportedDecoding {
   int32 ability_av1 = 6;
   CodecAbility i444 = 7;
   Chroma prefer_chroma = 8;
+  bool mac_hdr_pq = 1001; // Explicit request and native renderer capability, independent of desktop HDR.
 }
 
 message OptionMessage {
