@@ -2282,7 +2282,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   }
 
   Rect? scaledRect() {
-    if (ffiModel.macDisplayPoints) return ffiModel.rect;
+    if (ffiModel.pi.macDisplayPoints) return ffiModel.rect;
     final scale = pi.scaleOfDisplay(pi.currentDisplay);
     final rect = ffiModel.rect;
     if (rect == null) {

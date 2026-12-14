@@ -114,8 +114,6 @@ class FfiModel with ChangeNotifier {
   MacDisplayPreference? _pendingMacDisplay;
   final macDisplays = MacDisplaySession();
   bool _isMonitorWindow = false;
-  bool macDisplayPoints = false;
-  bool get useLogicalDisplaySize => isPeerLinux || macDisplayPoints;
 
   void _clearMacLease() {
     if (!macDisplays.active) return;
@@ -262,7 +260,7 @@ class FfiModel with ChangeNotifier {
     if (displays.isEmpty) {
       return null;
     }
-    if (useLogicalDisplaySize) {
+    if (_pi.useLogicalDisplaySize) {
       useDisplayScale = true;
     }
     int scale(int len, double s) {
@@ -327,7 +325,6 @@ class FfiModel with ChangeNotifier {
   clear() {
     _pi = PeerInfo();
     privacyNotice.value = 0;
-    macDisplayPoints = false;
     macDisplays.clear();
     _pendingMacDisplay = null;
     lastUserDisplay = null;
@@ -874,7 +871,7 @@ class FfiModel with ChangeNotifier {
     }
     // In point coordinates a Retina toggle changes texture dimensions even
     // when all logical bounds remain identical.
-    if (macDisplayPoints && newRect == _rect) {
+    if (_pi.macDisplayPoints && newRect == _rect) {
       _updateSessionWidthHeight(sessionId);
     }
     if (newRect != _rect) {
@@ -937,7 +934,7 @@ class FfiModel with ChangeNotifier {
     _pi.displays[display] = newDisplay;
 
     if (!_pi.isSupportMultiUiSession || _pi.currentDisplay == display ||
-        (macDisplayPoints && _pi.currentDisplay == kAllDisplayValue)) {
+        (_pi.macDisplayPoints && _pi.currentDisplay == kAllDisplayValue)) {
       updateCurDisplay(sessionId);
     }
 
@@ -1468,7 +1465,7 @@ class FfiModel with ChangeNotifier {
     _pi.username = evt['username'];
     _pi.hostname = evt['hostname'];
     _pi.platform = evt['platform'];
-    macDisplayPoints = _macRemoteDesktop && evt['mac_display_points'] == 'true';
+    _pi.macDisplayPoints = _macRemoteDesktop && evt['mac_display_points'] == 'true';
     _pi.sasEnabled = evt['sas_enabled'] == 'true';
     final currentDisplay = int.parse(evt['current_display']);
     final previousMonitor = _isMonitorWindow && macDisplays.active
@@ -2611,7 +2608,7 @@ class CanvasModel with ChangeNotifier {
     }
 
     _devicePixelRatio = ui.window.devicePixelRatio;
-    if (kIgnoreDpi && parent.target?.ffiModel.macDisplayPoints != true) {
+    if (kIgnoreDpi && parent.target?.ffiModel.pi.macDisplayPoints != true) {
       if (style == kRemoteViewStyleOriginal) {
         _scale = 1.0 / _devicePixelRatio;
       } else if (_scale != 0 && style == kRemoteViewStyleCustom) {
@@ -2943,7 +2940,7 @@ class CanvasModel with ChangeNotifier {
   reset() {
     _scale = _lastViewStyle.scale;
     _devicePixelRatio = ui.window.devicePixelRatio;
-    if (kIgnoreDpi && parent.target?.ffiModel.macDisplayPoints != true &&
+    if (kIgnoreDpi && parent.target?.ffiModel.pi.macDisplayPoints != true &&
         _lastViewStyle.style == kRemoteViewStyleOriginal) {
       _scale = 1.0 / _devicePixelRatio;
     }
@@ -4707,6 +4704,8 @@ class Features {
 const kInvalidDisplayIndex = -1;
 
 class PeerInfo with ChangeNotifier {
+  bool macDisplayPoints = false;
+  bool get useLogicalDisplaySize => platform == kPeerPlatformLinux || macDisplayPoints;
   String version = '';
   String username = '';
   String hostname = '';

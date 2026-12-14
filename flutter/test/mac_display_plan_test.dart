@@ -77,7 +77,7 @@ void main() {
       }),
     ]);
     expect(model.displaysRect(), const Rect.fromLTWH(0, 0, 3456, 2160));
-    model.macDisplayPoints = true;
+    model.pi.macDisplayPoints = true;
     expect(model.displaysRect(), const Rect.fromLTWH(0, 0, 1728, 1080));
     model.pi.currentDisplay = 1;
     expect(model.displaysRect(), const Rect.fromLTWH(1728, 0, 1440, 900));
