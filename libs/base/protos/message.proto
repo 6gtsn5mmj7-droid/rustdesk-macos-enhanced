@@ -89,6 +89,7 @@ message LoginRequest {
   bool request_better_display = 1001;
   string mac_display_v1 = 1002; // Optional, bounded JSON. Empty retains pre-v1 behavior.
   bool mac_display_points = 1003; // Can use Quartz points independently of per-display video density.
+  bool mac_virtual_hdr = 1004; // Request HDR on the virtual desktop only. v1 stays SDR for older receivers.
 }
 
 message Terminal {
@@ -145,6 +146,8 @@ message PeerInfo {
   repeated uint32 mac_display_ids = 1003; // Lease order, independent of the current monitor indices.
   bool mac_physical_disconnected = 1004;
   bool mac_display_points = 1005; // Negotiated once per connection, also for cursor coordinates.
+  bool mac_virtual_hdr = 1006; // Confirmed by the display agent. Does not describe the video codec.
+  bool mac_virtual_hdr_available = 1007; // A capable agent and system are both required.
 }
 
 message WindowsSession {  
@@ -841,6 +844,7 @@ message MessageQuery {
 }
 
 message Misc {
+  bool mac_virtual_hdr = 1004; // Request or confirmation accompanying a Mac display update.
   oneof union {
     ChatMessage chat_message = 4;
     SwitchDisplay switch_display = 5;

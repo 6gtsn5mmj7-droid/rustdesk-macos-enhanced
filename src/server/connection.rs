@@ -2113,6 +2113,7 @@ impl Connection<'_> {
         {
             platform_additions.insert("better_display".into(), json!(true));
             platform_additions.insert("mac_display_v1".into(), json!(true));
+            platform_additions.insert("mac_virtual_hdr_supported".into(), json!(true));
             platform_additions.insert(
                 "supported_privacy_mode_impl".into(),
                 json!(privacy_mode::get_supported_privacy_mode_impl()),
@@ -4117,6 +4118,7 @@ impl Connection<'_> {
                             if let Some(reply) = crate::platform::better_display::update(
                                 &mut self.better_display,
                                 &request,
+                                misc.mac_virtual_hdr,
                             )
                             .await
                             {

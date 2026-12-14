@@ -181,11 +181,12 @@ final class Agent {
             remove(client)
         }
         do {
-            guard inConsoleSession(), let settings = try Settings.load(), settings.enabled,
-                  let profile = settings.profiles.first(where: { $0.controller == id })
-            else { decline(1); return }
+            let settings = try Settings.load() ?? Settings()
+            guard inConsoleSession(), settings.enabled, client.awaitingReply else { decline(1); return }
+            let paired = settings.profiles.first(where: { $0.controller == id })
             let payload = Data(bytes[start...])
             if payload == Data("physical".utf8) {
+                guard let profile = paired else { decline(1); return }
                 guard let target = DynamicDisplays.physicalTarget(profile.physicalTag)
                 else { decline(2); return }
                 var value = target.bigEndian
@@ -197,13 +198,21 @@ final class Agent {
             else { decline(2); return }
             guard let request = try? JSONDecoder().decode(DynamicRequest.self, from: payload), request.valid
             else { decline(3); return }
-            try dynamic.acquire(request, profile: profile, allowDisconnect: settings.disconnectPhysical,
-                                rejoining: !hasLease)
+            if request.hdr && !RDCanRequestHDR() { decline(5); return }
+            // Pairings select presets. Dynamic sessions use the actual online
+            // hardware inventory, never a list supplied by the controller.
+            try dynamic.acquire(request, controller: id, allowDisconnect: settings.disconnectPhysical,
+                                rejoining: !hasLease) { inConsoleSession() && client.awaitingReply }
             var reply = [UInt8]()
             for screen in dynamic.ids {
                 withUnsafeBytes(of: screen.bigEndian) { reply.append(contentsOf: $0) }
             }
-            reply.append(dynamic.disconnected ? 1 : 0)
+            // Keep the old SDR response bytes. Bit 1 confirms HDR only after
+            // the actual mode was verified on every requested display.
+            var flags: UInt8 = dynamic.disconnected ? 1 : 0
+            if request.hdr { flags |= 2 }
+            if request.reportHDR == true && RDCanRequestHDR() { flags |= 4 }
+            reply.append(flags)
             client.initial.removeAll()
             client.active = true
             client.dynamic = true
@@ -235,11 +244,12 @@ final class Agent {
                 client.initial.removeFirst(3 + size)
                 var reply: UInt8 = 0
                 do {
-                    if inConsoleSession(), let settings = try Settings.load(), settings.enabled,
-                       settings.profiles.contains(where: { $0.controller == dynamic.owner }),
+                    let settings = try Settings.load() ?? Settings()
+                    if inConsoleSession(), settings.enabled, dynamic.owner != nil,
                        clients.values.filter({ $0.active }).count == 1 {
-                        try dynamic.update(JSONDecoder().decode(DynamicRequest.self, from: data))
-                        reply = 1
+                        let request = try JSONDecoder().decode(DynamicRequest.self, from: data)
+                        try dynamic.update(request)
+                        reply = request.hdr ? 3 : 1
                     }
                 } catch { logFailure(error) }
                 if write(client.fd, &reply, 1) != 1 { remove(client, goodbye: true); return }

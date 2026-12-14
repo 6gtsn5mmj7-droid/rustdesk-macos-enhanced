@@ -40,7 +40,7 @@ pub(crate) struct Lease {
 const REQUEST_V1: u8 = 0xfe;
 const MAX_FRAME: usize = 1024;
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Mode {
     width: u32,
@@ -49,7 +49,7 @@ struct Mode {
     hz: u32,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
     Follow {},
@@ -70,8 +70,8 @@ impl Request {
             return None;
         }
         let request: Request = serde_json::from_str(value).ok()?;
-        if let Self::Dynamic { screens, hdr, .. } = &request {
-            if *hdr || !(1..=3).contains(&screens.len()) {
+        if let Self::Dynamic { screens, .. } = &request {
+            if !(1..=3).contains(&screens.len()) {
                 return None;
             }
             let mut total = 0;
@@ -92,6 +92,24 @@ impl Request {
         }
         Some(request)
     }
+
+    fn hdr(&self) -> bool {
+        matches!(self, Self::Dynamic { hdr: true, .. })
+    }
+
+    // Receivers before Enhanced.10 reject the entire layout if v1 contains
+    // hdr=true. Carry that bit separately and only enable it on the local IPC.
+    fn payload(&self, local_hdr: Option<bool>) -> Option<String> {
+        let mut value = serde_json::to_value(self).ok()?;
+        if let Self::Dynamic { .. } = self {
+            value["hdr"] = local_hdr.unwrap_or(false).into();
+            if local_hdr.is_some() {
+                value["reportHDR"] = true.into();
+            }
+        }
+        let text = value.to_string();
+        (text.len() <= MAX_FRAME).then_some(text)
+    }
 }
 
 #[cfg(feature = "flutter")]
@@ -110,6 +128,10 @@ pub(crate) fn configure_login(login: &mut LoginRequest, saved: &str) {
     };
     let text = payload.to_string();
     if let Some(request) = Request::parse(&text) {
+        let Some(text) = request.payload(None) else {
+            return;
+        };
+        login.mac_virtual_hdr = request.hdr();
         login.request_better_display = matches!(request, Request::Preset {});
         login.mac_display_points =
             matches!(request, Request::Dynamic {screens, ..} if screens.len() > 1);
@@ -119,11 +141,13 @@ pub(crate) fn configure_login(login: &mut LoginRequest, saved: &str) {
 
 #[cfg(feature = "flutter")]
 pub(crate) fn update_message(text: String) -> Option<Message> {
-    if !matches!(Request::parse(&text), Some(Request::Dynamic { .. })) {
+    let request = Request::parse(&text)?;
+    if !matches!(request, Request::Dynamic { .. }) {
         return None;
     }
     let mut misc = Misc::new();
-    misc.set_mac_display_update_v1(text);
+    misc.mac_virtual_hdr = request.hdr();
+    misc.set_mac_display_update_v1(request.payload(None)?);
     let mut msg = Message::new();
     msg.set_misc(misc);
     Some(msg)
@@ -146,6 +170,7 @@ fn request_frame(id: &str, payload: &str) -> Vec<u8> {
 async fn request_agent(
     login: &LoginRequest,
     request: &Request,
+    hdr: bool,
     info: &mut PeerInfo,
 ) -> Result<Option<Lease>, &'static str> {
     let Some(home) = hbb_common::tokio::task::spawn_blocking(super::get_active_user_home)
@@ -160,21 +185,26 @@ async fn request_agent(
             screens,
             disconnect,
             ..
-        } => (login.mac_display_v1.as_str(), screens.len(), *disconnect),
-        Request::Physical {} => ("physical", 0, false),
+        } => (
+            request.payload(Some(hdr)).ok_or("invalid")?,
+            screens.len(),
+            *disconnect,
+        ),
+        Request::Physical {} => ("physical".to_owned(), 0, false),
         _ => return Err("invalid"),
     };
     let exchange = async {
         let mut socket =
             UnixStream::connect(home.join(".rustdesk-betterdisplay/control.sock")).await?;
         socket
-            .write_all(&request_frame(&login.my_id, payload))
+            .write_all(&request_frame(&login.my_id, &payload))
             .await?;
         let first = socket.read_u32().await?;
         if first == 0 {
             let reason = match socket.read_u8().await? {
                 1 => "denied",
                 2 => "busy",
+                3 | 5 if hdr => "hdr_unsupported",
                 3 => "invalid",
                 _ => "failed",
             };
@@ -193,7 +223,14 @@ async fn request_agent(
             }
             ids.push(id);
         }
-        info.mac_physical_disconnected = socket.read_u8().await? == 1;
+        let flags = socket.read_u8().await?;
+        if flags > 7 || (flags & 2 != 0) != hdr {
+            socket.write_u8(b'R').await?;
+            return Ok(Err("failed"));
+        }
+        info.mac_physical_disconnected = flags & 1 != 0;
+        info.mac_virtual_hdr = hdr;
+        info.mac_virtual_hdr_available = flags & 4 != 0;
         let dynamic = DynamicLease {
             ids,
             disconnect,
@@ -214,17 +251,20 @@ async fn request_agent(
         .map_err(|_| "unavailable")?
 }
 
-pub(crate) async fn update(active: &mut Option<Lease>, text: &str) -> Option<Message> {
+pub(crate) async fn update(active: &mut Option<Lease>, text: &str, hdr: bool) -> Option<Message> {
     let lease = active.as_mut()?;
     let dynamic = lease.dynamic.as_mut()?;
     let throttled = dynamic
         .last_update
         .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-    let valid = !throttled
-        && matches!(Request::parse(text), Some(Request::Dynamic {screens, disconnect, ..})
-        if screens.len() == dynamic.ids.len() && disconnect == dynamic.disconnect);
+    let request = Request::parse(text).filter(|request| {
+        !throttled
+            && matches!(request, Request::Dynamic { screens, disconnect, .. }
+            if screens.len() == dynamic.ids.len() && *disconnect == dynamic.disconnect)
+    });
+    let hdr = hdr || request.as_ref().is_some_and(Request::hdr);
     let mut accepted = false;
-    if valid {
+    if let Some(text) = request.and_then(|r| r.payload(Some(hdr))) {
         dynamic.last_update = Some(std::time::Instant::now());
         let exchange = async {
             lease.socket.write_u8(b'U').await?;
@@ -233,12 +273,13 @@ pub(crate) async fn update(active: &mut Option<Lease>, text: &str) -> Option<Mes
             lease.socket.read_u8().await
         };
         match timeout(Duration::from_secs(5), exchange).await {
-            Ok(Ok(ack)) => accepted = ack == 1,
+            Ok(Ok(ack)) => accepted = ack == if hdr { 3 } else { 1 },
             // A partial frame cannot safely be followed by a heartbeat.
             _ => *active = None,
         }
     }
     let mut reply = Misc::new();
+    reply.mac_virtual_hdr = accepted && hdr;
     reply.set_mac_display_updated_v1(accepted);
     let mut msg = Message::new();
     msg.set_misc(reply);
@@ -361,13 +402,25 @@ async fn requested_displays(
             info.mac_display_status = "unavailable".into();
             Lease::acquire_header(login, 0x80 | login.my_id.len() as u8).await
         }
-        _ => match request_agent(login, &request, info).await {
-            Ok(value) => value,
-            Err(status) => {
-                info.mac_display_status = status.into();
-                return snapshot().await;
+        _ => {
+            let hdr = matches!(request, Request::Dynamic { .. })
+                && (login.mac_virtual_hdr || request.hdr());
+            let result = request_agent(login, &request, hdr, info).await;
+            // Only retry a pre-activation capability refusal. Never repeat a
+            // write after a timeout or an ambiguous change of topology.
+            let result = if matches!(result, Err("hdr_unsupported")) {
+                request_agent(login, &request, false, info).await
+            } else {
+                result
+            };
+            match result {
+                Ok(value) => value,
+                Err(status) => {
+                    info.mac_display_status = status.into();
+                    return snapshot().await;
+                }
             }
-        },
+        }
     };
     let Some(lease) = lease else {
         let (list, mut index) = snapshot().await?;
@@ -414,6 +467,8 @@ async fn requested_displays(
     lease.release().await;
     info.mac_display_status = "failed".into();
     info.mac_physical_disconnected = false;
+    info.mac_virtual_hdr = false;
+    info.mac_virtual_hdr_available = false;
     snapshot().await
 }
 
@@ -498,12 +553,33 @@ mod tests {
         assert!(update_message(r#"{"mode":"physical"}"#.to_owned()).is_none());
     }
 
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn hdr_is_opt_in_without_breaking_legacy_sdr_requests() {
+        let text = DYNAMIC.replace(r#""hdr":false"#, r#""hdr":true"#);
+        let mut login = LoginRequest::new();
+        configure_login(&mut login, &format!(r#"{{"request":{text}}}"#));
+        assert!(login.mac_virtual_hdr);
+        let request = Request::parse(&login.mac_display_v1).unwrap();
+        assert!(!request.hdr());
+        let ipc = request.payload(Some(login.mac_virtual_hdr)).unwrap();
+        let local: serde_json::Value = serde_json::from_str(&ipc).unwrap();
+        assert_eq!(local["hdr"], true);
+        assert_eq!(local["reportHDR"], true);
+        assert!(!login.mac_display_v1.contains("reportHDR"));
+        let msg = update_message(text).unwrap();
+        assert!(msg.misc().mac_virtual_hdr);
+        assert!(!Request::parse(msg.misc().mac_display_update_v1())
+            .unwrap()
+            .hdr());
+    }
+
     #[test]
     fn reject_unsupported_modes_and_oversized_desktops() {
         for invalid in [
             DYNAMIC.replace("1728", "1727"),
             DYNAMIC.replace("60", "120"),
-            DYNAMIC.replace(r#""hdr":false"#, r#""hdr":true"#),
+            DYNAMIC.replace(r#""hdr":false"#, r#""hdr":1"#),
             DYNAMIC.replace("1728", "4294967295"),
             DYNAMIC.replace("retina", "ignored"),
             " ".repeat(1025),
@@ -526,7 +602,7 @@ mod tests {
             display_id: 42,
             dynamic: None,
         });
-        assert!(update(&mut active, DYNAMIC).await.is_none());
+        assert!(update(&mut active, DYNAMIC, false).await.is_none());
         active.as_mut().unwrap().dynamic = Some(DynamicLease {
             ids: vec![42],
             disconnect: true,
@@ -537,12 +613,20 @@ mod tests {
             let size = agent.read_u16().await.unwrap();
             let mut bytes = vec![0; size as usize];
             agent.read_exact(&mut bytes).await.unwrap();
-            assert_eq!(&bytes, DYNAMIC.as_bytes());
+            let mut local = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+            assert_eq!(
+                local.as_object_mut().unwrap().remove("reportHDR"),
+                Some(true.into())
+            );
+            assert_eq!(
+                local,
+                serde_json::from_str::<serde_json::Value>(DYNAMIC).unwrap()
+            );
             agent.write_u8(1).await.unwrap();
         };
-        let (reply, ()) = tokio::join!(update(&mut active, DYNAMIC), ack);
+        let (reply, ()) = tokio::join!(update(&mut active, DYNAMIC, false), ack);
         assert!(reply.unwrap().misc().mac_display_updated_v1());
-        assert!(!update(&mut active, DYNAMIC)
+        assert!(!update(&mut active, DYNAMIC, false)
             .await
             .unwrap()
             .misc()

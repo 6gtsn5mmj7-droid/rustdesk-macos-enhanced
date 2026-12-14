@@ -17,7 +17,7 @@ struct RecentController: Codable {
 }
 
 private enum Column: String, CaseIterable {
-    case name = "主控名称", controller = "RustDesk ID", virtual = "专用虚拟屏", physical = "物理屏"
+    case name = "主控名称", controller = "RustDesk ID", virtual = "专用虚拟屏", physical = "首选物理屏"
     case autoSwitch = "兼容客户端"
     var isScreen: Bool { self == .virtual || self == .physical }
 }
@@ -52,6 +52,7 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
     private let search = NSSearchField()
     private let removeButton = NSButton()
     private let status = NSTextField(wrappingLabelWithString: "")
+    private static let dynamicHint = "动态屏无需配对。首选物理屏仅用于选屏，断屏开关适用于全部物理屏。"
 
     init(virtual: [DisplayChoice]?, physical: [DisplayChoice]?) throws {
         self.virtual = virtual ?? []
@@ -126,6 +127,7 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         scroll.hasHorizontalScroller = true
         scroll.documentView = table
         status.textColor = .secondaryLabelColor
+        status.stringValue = Self.dynamicHint
         let stack = NSStackView(views: [toolbar, scroll, status])
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -149,8 +151,7 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
 
     private func choices(_ profile: ControllerProfile, _ kind: Column) -> [DisplayChoice] {
         let tag = kind == .virtual ? profile.virtualTag : profile.physicalTag
-        let keep = kind == .physical && profile.dynamicOnly == true
-        var values = [DisplayChoice(tag: 0, name: keep ? "保持连接" : "请选择")] + screens(kind)
+        var values = [DisplayChoice(tag: 0, name: kind == .physical ? "自动" : "请选择")] + screens(kind)
         if kind == .virtual { values.append(DisplayChoice(tag: -1, name: "仅动态建屏")) }
         if tag != 0 && !values.contains(where: { $0.tag == tag }) {
             values.append(DisplayChoice(tag: tag, name: "当前不可用"))
@@ -166,7 +167,7 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         case .virtual, .physical:
             let tag = kind == .virtual ? row.virtualTag : row.physicalTag
             if kind == .virtual && row.dynamicOnly == true { return "仅动态建屏" }
-            guard tag != 0 else { return row.dynamicOnly == true ? "保持连接" : "请选择" }
+            guard tag != 0 else { return kind == .physical ? "自动" : "请选择" }
             return "\(screens(kind).first { $0.tag == tag }?.name ?? "当前不可用")（#\(tag)）"
         }
     }
@@ -269,7 +270,7 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
             }
             selection = new?.controller
             status.textColor = .secondaryLabelColor
-            status.stringValue = new?.complete == false ? "已保存，可继续填写 ID 或选择显示器。" : ""
+            status.stringValue = new?.complete == false ? "已保存，可继续填写 ID 或选择显示器。" : Self.dynamicHint
         } catch {
             status.textColor = .systemRed
             status.stringValue = String(describing: error)
@@ -287,7 +288,8 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         if profiles.contains(where: { $0.controller == id }) { refresh(select: id) }
         else {
             let row = ControllerProfile(controller: id, name: name, virtualTag: virtual.count == 1 ? virtual[0].tag : 0,
-                                        physicalTag: physical.count == 1 ? physical[0].tag : 0)
+                                        physicalTag: physical.count == 1 ? physical[0].tag : 0,
+                                        automaticPhysical: physical.count == 1 ? nil : true)
             change(nil, to: row)
         }
     }
@@ -367,7 +369,11 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
                 new.dynamicOnly = options[i].tag == -1 ? true : nil
                 new.virtualTag = max(0, options[i].tag)
                 if new.dynamicOnly == true { new.autoSwitch = nil }
-            } else { new.physicalTag = options[i].tag }
+                if new.physicalTag == 0 { new.automaticPhysical = true }
+            } else {
+                new.physicalTag = options[i].tag
+                new.automaticPhysical = new.physicalTag == 0 ? true : nil
+            }
         }
         if old != new { change(old, to: new) }
     }

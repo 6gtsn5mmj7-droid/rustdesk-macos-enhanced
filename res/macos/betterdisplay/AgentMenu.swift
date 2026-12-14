@@ -16,7 +16,7 @@ struct DisplayChoice {
 final class AgentMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private let enable = NSMenuItem(title: "启用显示联动", action: #selector(toggleEnabled), keyEquivalent: "")
-    private let disconnect = NSMenuItem(title: "联动时断开物理屏", action: #selector(toggleDisconnect), keyEquivalent: "")
+    private let disconnect = NSMenuItem(title: "联动时断开所有物理屏", action: #selector(toggleDisconnect), keyEquivalent: "")
     private let configure = NSMenuItem(title: "配对与显示器设置…", action: #selector(editSettings), keyEquivalent: "")
     private var loadingChoices = false
     private var settingsWindow: PairingWindow?
@@ -62,11 +62,13 @@ final class AgentMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        let settings = try? Settings.load()
+        let settings = try? (Settings.load() ?? Settings())
         enable.state = settings?.enabled == true ? .on : .off
         disconnect.state = settings?.disconnectPhysical == true ? .on : .off
-        enable.isEnabled = settings?.profiles.isEmpty == false
-        disconnect.isEnabled = enable.isEnabled
+        enable.isEnabled = settings != nil
+        enable.toolTip = "开启后，已登录且有控制权限的增强版主控可直接申请动态屏。"
+        disconnect.isEnabled = settings != nil
+        disconnect.toolTip = "虚拟屏就绪后，断开当前在线的所有物理屏。退出后恢复原布局。"
         configure.isEnabled = !loadingChoices
     }
 
@@ -76,7 +78,7 @@ final class AgentMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func toggle(_ key: WritableKeyPath<Settings, Bool>) {
         do {
             try Settings.update { previous in
-                guard var settings = previous else { throw DisplayError("请先设置配对与显示器。") }
+                var settings = previous ?? Settings()
                 settings[keyPath: key].toggle()
                 return settings
             }

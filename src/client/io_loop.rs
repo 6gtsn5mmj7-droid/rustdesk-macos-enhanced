@@ -2526,8 +2526,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     #[cfg(all(target_os = "macos", feature = "flutter"))]
                     Some(misc::Union::MacDisplayUpdatedV1(ok)) => {
-                        self.handler.set_platform_additions(if ok {
-                            r#"{"mac_display_update_failed":false}"#
+                        self.handler.set_platform_additions(if ok && misc.mac_virtual_hdr {
+                            r#"{"mac_display_update_failed":false,"mac_virtual_hdr":true}"#
+                        } else if ok {
+                            r#"{"mac_display_update_failed":false,"mac_virtual_hdr":false}"#
                         } else {
                             r#"{"mac_display_update_failed":true}"#
                         });

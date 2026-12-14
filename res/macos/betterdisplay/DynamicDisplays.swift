@@ -52,9 +52,10 @@ struct DynamicRequest: Decodable, Equatable {
     let vertical: Bool
     let disconnect: Bool
     let hdr: Bool
+    let reportHDR: Bool?
 
     var valid: Bool {
-        mode == "dynamic" && !hdr && (1...3).contains(screens.count) && screens.allSatisfy(\.valid) &&
+        mode == "dynamic" && (1...3).contains(screens.count) && screens.allSatisfy(\.valid) &&
             screens.reduce(0) { $0 + $1.pixels } <= 32_000_000
     }
 }
@@ -74,8 +75,8 @@ private final class NativeScreen {
         handle = object
     }
 
-    func apply(_ mode: DynamicMode) throws {
-        guard mode.valid, RDApplyMode(handle, UInt32(mode.width), UInt32(mode.height), mode.retina, UInt32(mode.hz))
+    func apply(_ mode: DynamicMode, hdr: Bool) throws {
+        guard mode.valid, RDApplyMode(handle, UInt32(mode.width), UInt32(mode.height), mode.retina, UInt32(mode.hz), hdr)
         else { throw DisplayError("Cannot apply requested virtual display mode") }
     }
 
@@ -102,6 +103,7 @@ private struct SavedDisplay: Codable {
 private struct DynamicJournal: Codable {
     let original: [SavedDisplay]
     var reconnect: Physical?
+    var reconnectGroup: [Physical]?
     var onlyPhysicalDevice = false
 
     init() throws {
@@ -176,7 +178,9 @@ final class DynamicDisplays {
     init(directory: URL) { journal = directory.appendingPathComponent("dynamic-recovery.json") }
 
     private func verified(_ request: DynamicRequest) -> Bool {
-        screens.count == request.screens.count && zip(screens, request.screens).allSatisfy { $1.matches($0.id) }
+        screens.count == request.screens.count && zip(screens, request.screens).allSatisfy { screen, mode in
+            mode.matches(screen.id) && (RDDisplayHDRState(screen.id) == 1) == request.hdr
+        }
     }
 
     private func waitForModes(_ request: DynamicRequest, until end: Double) throws {
@@ -192,7 +196,7 @@ final class DynamicDisplays {
             }
             usleep(40_000)
         } while now() < end
-        throw DisplayError("Virtual mode, Retina scale or refresh rate did not match the request")
+        throw DisplayError("Virtual display size, Retina scale, HDR or refresh rate did not match the request")
     }
 
     private func arrange(_ request: DynamicRequest, until end: Double) throws {
@@ -216,42 +220,53 @@ final class DynamicDisplays {
     }
 
     static func physicalTarget(_ tag: Int) -> CGDirectDisplayID? {
-        guard tag > 0 else { return nil }
         let end = now() + 4.5
         repeat {
-            if let target = try? physicalDisplays(until: end).first(where: { $0.tag == tag })?.activeID {
-                return target
+            if let ports = try? physicalDisplays(until: end),
+               let target = ports.first(where: { $0.tag == tag }) ??
+                   ports.first(where: { $0.activeID == CGMainDisplayID() }) ?? ports.first {
+                return target.activeID
             }
             usleep(200_000)
         } while now() < end
         return nil
     }
 
-    private func prepare(physicalTag: Int?, until end: Double) throws -> (DynamicJournal, Physical?) {
+    private func prepare(disconnect: Bool, until end: Double) throws -> (DynamicJournal, [Physical]) {
         while true {
-            do {
-                var state = try DynamicJournal()
-                guard let tag = physicalTag else { return (state, nil) }
-                guard let screen = try physicalDisplays(until: end).first(where: { $0.tag == tag }),
-                      let id = screen.activeID, state.original.contains(where: { $0.id == id }),
-                      try bd(["get"] + screen.selector + ["-connected"], until: end) == "on"
-                else { throw DisplayError("Configured physical screen not ready") }
-                state.onlyPhysicalDevice = (try? bd(["get", "-type=Display", "-objectType=display",
-                                                     "-identifier=tagID"], until: end)) == String(tag)
-                return (state, screen)
-            } catch {
+            let state: DynamicJournal
+            do { state = try DynamicJournal() }
+            catch {
                 guard now() + 0.25 < end else { throw error }
+                usleep(250_000)
+                continue
+            }
+            guard disconnect, FileManager.default.isExecutableFile(atPath: betterDisplay.path)
+            else { return (state, []) }
+            do {
+                let ports = try physicalDisplays(until: end)
+                guard ports.allSatisfy({ port in
+                    guard let id = port.activeID else { return false }
+                    return state.original.contains { $0.id == id }
+                }) else { throw DisplayError("Physical screen list changed") }
+                return (state, ports)
+            } catch {
+                if now() + 0.25 >= end {
+                    // Native desktops still work without a usable port manager.
+                    NSLog("BetterDisplay: keeping current outputs after %@", String(describing: error))
+                    return (state, [])
+                }
                 usleep(250_000)
             }
         }
     }
 
-    func acquire(_ request: DynamicRequest, profile: ControllerProfile, allowDisconnect: Bool,
-                 rejoining: Bool) throws {
-        guard request.valid else { throw DisplayError("Unsupported dynamic layout") }
-        let turnOff = request.disconnect && allowDisconnect && profile.physicalTag > 0
+    func acquire(_ request: DynamicRequest, controller: String,
+                 allowDisconnect: Bool, rejoining: Bool, stillRequested: () -> Bool) throws {
+        guard request.valid, !request.hdr || RDCanRequestHDR() else { throw DisplayError("Unsupported dynamic layout") }
+        let turnOff = request.disconnect && allowDisconnect
         if let current {
-            guard owner == profile.controller, disconnected == turnOff,
+            guard owner == controller, !disconnected || (turnOff && Physical.onlineHardware(excluding: ids)?.isEmpty == true),
                   !invalid, verified(current), screens.first?.id == CGMainDisplayID()
             else { throw DisplayError("A different display layout is already active") }
             // A transient canvas update is not persisted as the next login size.
@@ -264,38 +279,59 @@ final class DynamicDisplays {
         guard !pending else { throw DisplayError("Dynamic recovery is pending") }
         let start = now()
         let end = start + (turnOff ? 12.5 : 8.5)
-        var (state, managed) = try prepare(physicalTag: turnOff ? profile.physicalTag : nil, until: start + 4.5)
-        guard inConsoleSession() else { throw DisplayError("Console user changed") }
+        var (state, ports) = try prepare(disconnect: turnOff, until: start + 4.5)
+        if ports.count == 1 {
+            state.onlyPhysicalDevice = (try? bd(["get", "-type=Display", "-objectType=display",
+                                                 "-identifier=tagID"], until: end)) == String(ports[0].tag)
+        }
+        guard stillRequested() else { throw DisplayError("Display request ended") }
         try state.save(journal)
         original = state.original
         for (index, mode) in request.screens.enumerated() {
             let screen = try NativeScreen(slot: index + 1)
             screens.append(screen)
-            try screen.apply(mode)
+            try screen.apply(mode, hdr: request.hdr)
         }
         try waitForModes(request, until: end)
         try arrange(request, until: end)
-        if let managed {
-            guard let id = managed.activeID, !ids.contains(id), CGMainDisplayID() == screens.first?.id,
-                  inConsoleSession() else { throw DisplayError("Cannot verify physical fallback") }
-            state.reconnect = managed
+        if !ports.isEmpty {
+            guard ports.allSatisfy({ port in
+                guard let id = port.activeID else { return false }
+                return !ids.contains(id) && isPhysicalOutput(id) == true && CGDisplayIsInMirrorSet(id) == 0
+            }), CGMainDisplayID() == screens.first?.id, verified(request), stillRequested()
+            else { throw DisplayError("Cannot verify virtual primary and physical fallbacks") }
+            if ports.count == 1 { state.reconnect = ports[0] }
+            else { state.reconnectGroup = ports }
             try state.save(journal)
-            try managed.setConnected(false, until: end, dynamic: true)
+            guard stillRequested(), verified(request), CGMainDisplayID() == screens.first?.id
+            else { throw DisplayError("Display request or topology changed before disconnect") }
+            if ports.count == 1 {
+                try ports[0].setConnected(false, until: end, dynamic: true)
+            } else {
+                try Physical.switchGroup(ports, on: false, until: end)
+            }
             try arrange(request, until: end)
+            guard ports.allSatisfy({ $0.onlineID == nil }),
+                  Physical.onlineHardware(excluding: ids)?.isEmpty == true
+            else { throw DisplayError("Physical output still online or type unknown") }
         }
-        disconnected = turnOff
-        owner = profile.controller
+        disconnected = !ports.isEmpty
+        NSLog("RustDesk: verified %d dynamic screens, HDR=%d, disconnected %d physical displays",
+              screens.count, request.hdr ? 1 : 0, ports.count)
+        owner = controller
         current = request
     }
 
     func update(_ request: DynamicRequest) throws {
-        guard let previous = current, request.valid, request.screens.count == screens.count,
+        guard let previous = current, request.valid, !request.hdr || RDCanRequestHDR(),
+              request.screens.count == screens.count,
               request.disconnect == previous.disconnect, !invalid, CGMainDisplayID() == screens.first?.id
         else { throw DisplayError("Display count or physical policy requires reconnecting") }
         if previous == request && verified(previous) { return }
         do {
-            for (screen, mode) in zip(screens, request.screens) where !mode.matches(screen.id) {
-                try screen.apply(mode)
+            for (screen, mode) in zip(screens, request.screens)
+                where !mode.matches(screen.id) || (RDDisplayHDRState(screen.id) == 1) != request.hdr {
+                try screen.apply(mode, hdr: request.hdr)
             }
             let end = now() + 2
             try waitForModes(request, until: end)
@@ -303,7 +339,7 @@ final class DynamicDisplays {
             current = request
         } catch {
             do {
-                for (screen, mode) in zip(screens, previous.screens) { try screen.apply(mode) }
+                for (screen, mode) in zip(screens, previous.screens) { try screen.apply(mode, hdr: previous.hdr) }
                 let end = now() + 2
                 try waitForModes(previous, until: end)
                 try arrange(previous, until: end)
@@ -324,14 +360,38 @@ final class DynamicDisplays {
         }
     }
 
+    private func reconnectOriginal(_ screen: Physical, state: DynamicJournal, until end: Double) throws {
+        // Avoid holding the mixed layout in SDR while BetterDisplay scans
+        // profiles. Only take this path for a known offline, single original
+        // and live native screens. A pending unplug still needs a confirmed on.
+        guard state.original.count == 1, state.original[0].uuid == screen.uuid,
+              screen.activeID == nil, !screens.isEmpty else {
+            try screen.setConnected(true, until: end, dynamic: true)
+            return
+        }
+        _ = try bd(["set"] + screen.selector + ["-connected=on"], until: end, commandLimit: 7)
+        repeat {
+            if let id = screen.activeID, !ids.contains(id), CGDisplayIsOnline(id) > 0,
+               CGDisplayIsInMirrorSet(id) == 0, let mode = CGDisplayCopyDisplayMode(id),
+               mode.width > 0, mode.height > 0 { return }
+            usleep(40_000)
+        } while now() < end
+        throw DisplayError("Waiting for original physical display mode")
+    }
+
     func restore() throws {
         guard pending else { return }
         current = nil
         owner = nil
         let state = try JSONDecoder().decode(DynamicJournal.self, from: Data(contentsOf: journal))
         let end = now() + 8.5
+        if let group = state.reconnectGroup {
+            // A lost link must not strand other restored screens as secondaries.
+            // Keep retrying the exact original UUIDs, never wake unrelated ports.
+            try Physical.switchGroup(group, on: true, until: end)
+        }
         if let screen = state.reconnect {
-            do { try screen.setConnected(true, until: end, dynamic: true) }
+            do { try reconnectOriginal(screen, state: state, until: end) }
             catch {
                 if let fallback = state.original.compactMap({ $0.id }).first {
                     _ = makePrimary(fallback)
@@ -350,6 +410,10 @@ final class DynamicDisplays {
         // A successful BetterDisplay reconnect and readback can consume nearly
         // the entire CLI budget. WindowServer removal is a separate operation.
         let removalEnd = now() + 2.5
+        if state.reconnectGroup?.allSatisfy({ $0.activeID != nil }) == false ||
+            (state.reconnect != nil && state.reconnect?.activeID == nil) {
+            throw DisplayError("Physical display changed before virtual display removal")
+        }
         let old = ids
         screens.removeAll()
         while old.contains(where: { CGDisplayIsOnline($0) > 0 }) && now() < removalEnd { usleep(40_000) }
@@ -358,7 +422,10 @@ final class DynamicDisplays {
         if originals.count == state.original.count {
             try Placement.apply(originals, until: removalEnd)
         }
-        guard CGMainDisplayID() == first else { throw DisplayError("Physical primary changed during recovery") }
+        guard CGMainDisplayID() == first,
+              state.reconnectGroup?.allSatisfy({ $0.activeID != nil }) != false,
+              state.reconnect == nil || state.reconnect?.activeID != nil
+        else { throw DisplayError("Physical primary changed during recovery") }
         if !originals.isEmpty {
             movePointerIfNeeded(to: first, physical: state.original.map { Physical(tag: 0, uuid: $0.uuid) })
         }

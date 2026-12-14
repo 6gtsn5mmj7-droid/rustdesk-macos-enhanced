@@ -1,6 +1,7 @@
 #import "NativeDisplay.h"
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <dlfcn.h>
 
 // These CoreGraphics classes have no public SDK declarations. Resolve them only
 // when an authorized connection requests a temporary screen.
@@ -25,7 +26,32 @@
 
 @protocol RDMode
 - (instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height refreshRate:(double)hz;
+- (instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height
+                   refreshRate:(double)hz transferFunction:(uint32_t)transfer;
 @end
+
+// Only read the resulting mode. Never set HDR on an existing display.
+typedef bool (*RDReadHDR)(CGDirectDisplayID);
+static RDReadHDR RDGetHDRReader(void) {
+    static dispatch_once_t once;
+    static RDReadHDR reader;
+    dispatch_once(&once, ^{
+        void *library = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay",
+                               RTLD_LAZY | RTLD_LOCAL);
+        if (library) reader = (RDReadHDR)dlsym(library, "CoreDisplay_Display_IsHDRModeEnabled");
+    });
+    return reader;
+}
+
+bool RDCanRequestHDR(void) {
+    return RDGetHDRReader() && [NSClassFromString(@"CGVirtualDisplayMode") instancesRespondToSelector:
+        @selector(initWithWidth:height:refreshRate:transferFunction:)];
+}
+
+int32_t RDDisplayHDRState(uint32_t displayID) {
+    RDReadHDR read = RDGetHDRReader();
+    return read ? (read(displayID) ? 1 : 0) : -1;
+}
 
 void *RDCreateDisplay(uint32_t slot, uint32_t serial, uint32_t *displayID) {
     @try {
@@ -57,10 +83,18 @@ void *RDCreateDisplay(uint32_t slot, uint32_t serial, uint32_t *displayID) {
     }
 }
 
-bool RDApplyMode(void *handle, uint32_t width, uint32_t height, bool retina, uint32_t hz) {
+bool RDApplyMode(void *handle, uint32_t width, uint32_t height, bool retina, uint32_t hz, bool hdr) {
     @try {
         Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
-        id<RDMode> mode = [(id<RDMode>)[modeClass alloc] initWithWidth:width height:height refreshRate:hz];
+        id<RDMode> mode;
+        if (hdr) {
+            if (!RDCanRequestHDR()) return false;
+            // WindowServer uses EOTF 1 for HDR virtual display modes.
+            mode = [(id<RDMode>)[modeClass alloc] initWithWidth:width height:height
+                                                    refreshRate:hz transferFunction:1];
+        } else {
+            mode = [(id<RDMode>)[modeClass alloc] initWithWidth:width height:height refreshRate:hz];
+        }
         id<RDSettings> settings = [NSClassFromString(@"CGVirtualDisplaySettings") new];
         if (!mode || !settings) return false;
         settings.hiDPI = retina ? 1 : 0;

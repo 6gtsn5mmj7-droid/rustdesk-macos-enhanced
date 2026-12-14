@@ -52,6 +52,9 @@ Future<void> showMacDisplaySettings(
       screen: screen,
       canvas: ffi?.inputModel.imageWidgetSize,
       session: ffi?.ffiModel.macDisplays,
+      supportsHDR: ffi == null ||
+          ffi.ffiModel.pi.platformAdditions['mac_virtual_hdr_supported'] ==
+              true,
     ),
   );
   if (result == null) return;
@@ -77,6 +80,7 @@ class MacDisplayDialog extends StatefulWidget {
   final Size screen;
   final Size? canvas;
   final MacDisplaySession? session;
+  final bool supportsHDR;
 
   const MacDisplayDialog({
     super.key,
@@ -84,6 +88,7 @@ class MacDisplayDialog extends StatefulWidget {
     required this.screen,
     this.canvas,
     this.session,
+    this.supportsHDR = true,
   });
 
   @override
@@ -110,9 +115,9 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
 
   static const modes = {
     MacScreenMode.follow: ['遵循被控端设置', '由远端显示助手按这台主控的自动切屏设置决定。'],
-    MacScreenMode.physical: ['物理显示器', '跳过自动切屏，优先选择已连接的配对物理屏。'],
+    MacScreenMode.physical: ['物理显示器', '跳过自动切屏，优先选择已连接的首选物理屏。'],
     MacScreenMode.preset: ['预设虚拟显示器', '请求使用已配对的 BetterDisplay 专用屏，保留它当前的分辨率。'],
-    MacScreenMode.dynamic: ['动态虚拟显示器', '按下面的设置创建临时桌面，断开后由远端助手恢复原布局。'],
+    MacScreenMode.dynamic: ['动态虚拟显示器', '按下面的设置创建临时桌面。Agent.14 起无需预先配对。'],
   };
 
   Widget row(String label, Widget value, {IconData? icon}) => Padding(
@@ -221,6 +226,8 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
 
   List<Widget> dynamicOptions() {
     final count = plan.screens.length;
+    final active = widget.session;
+    final supported = widget.supportsHDR && active?.hdrUnavailable != true;
     final logical = choice.logical(area), pixels = choice.pixels(area);
     return [
       const Divider(height: 22),
@@ -354,12 +361,25 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
           (v) => setState(() => plan.followWindow = v),
         ),
       toggle(
-        '请求断开被控端物理屏',
+        '请求断开所有物理屏',
         plan.disconnect,
         (v) => setState(() => plan.disconnect = v),
       ),
-      Text('仅在远端助手允许且已指定物理屏时生效。', style: hint),
-      row('HDR 高动态范围', Text('暂不支持 · SDR', style: hint)),
+      Text('虚拟屏就绪后断开远端所有在线物理屏。需要远端助手允许及 BetterDisplay 支持。', style: hint),
+      toggle(
+        '虚拟屏 HDR（实验性）',
+        plan.hdr,
+        supported || plan.hdr ? (v) => setState(() => plan.hdr = v) : null,
+      ),
+      if (active != null && active.active)
+        Text(active.hdrActive ? '当前虚拟屏已启用 HDR' : '当前虚拟屏使用 SDR',
+            style:
+                hint.copyWith(color: active.hdrActive ? colors.primary : null)),
+      Text(
+          supported
+              ? '应用于本次创建的所有虚拟屏。远程视频仍按 SDR 传输。'
+              : '此连接未提供 HDR，请在远端升级应用和显示助手后重连。',
+          style: hint),
       if (count > 1) Text('多屏同时采集时，旧客户端接入可能将画质降至 1×。', style: hint),
       if (!plan.withinBudget(area))
         Text(
@@ -371,8 +391,16 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
 
   String get footer {
     final session = widget.session;
-    if (session == null) return '下次连接时生效，动态屏需要远端 Enhanced.8 和显示助手 Agent.12。';
-    if (session.canApply(plan)) return '本次会话可调整尺寸、缩放、Retina、刷新率和排列。';
+    if (session == null) {
+      return plan.dynamicMode && plan.hdr
+          ? '下次连接时生效。HDR 需要远端 Enhanced.10 和显示助手 Agent.14。'
+          : '下次连接时生效，动态屏需要远端 Enhanced.8 和显示助手 Agent.12。';
+    }
+    if (session.canApply(plan)) {
+      return widget.supportsHDR && !session.hdrUnavailable
+          ? '本次会话可调整尺寸、缩放、Retina、HDR、刷新率和排列。'
+          : '本次会话可调整尺寸、缩放、Retina、刷新率和排列。';
+    }
     return '保存到此设备，下次连接时生效。';
   }
 

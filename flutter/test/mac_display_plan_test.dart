@@ -132,6 +132,62 @@ void main() {
     }
   });
 
+  testWidgets(
+      'HDR is optional, persisted and distinct from a confirmed remote mode',
+      (tester) async {
+    final plan = MacDisplayPlan(mode: MacScreenMode.dynamic);
+    final old = jsonDecode(plan.encode(area)) as Map<String, dynamic>;
+    old.remove('hdr');
+    expect(MacDisplayPlan.decode(jsonEncode(old))!.hdr, isFalse);
+    plan.hdr = true;
+    final saved = plan.encode(area);
+    expect(MacDisplayPlan.decode(saved)!.request(area)['hdr'], isTrue);
+    final session = MacDisplaySession();
+    final messages = <String>[];
+    final event = {'mac_display_status': 'dynamic', 'mac_display_ids': '[49]'};
+    session.start(event, saved, const Size(1712, 1036), messages.add);
+    await tester.pump(const Duration(seconds: 1));
+    expect(session.hdrUnavailable, isTrue);
+    expect(session.hdrActive, isFalse);
+    expect(jsonDecode(messages.single)['hdr'], false);
+    session.start(
+        {...event, 'mac_virtual_hdr': 'true'}, saved, area, messages.add);
+    expect(session.hdrActive, isTrue);
+    plan.hdr = false;
+    expect(session.save(plan.encode(area), area), isTrue);
+    expect(jsonDecode(messages.last)['hdr'], false);
+    expect(session.hdrActive, isTrue); // Until confirmed by the receiver.
+    session.clear();
+  });
+
+  testWidgets('a refused HDR change does not disable SDR resizing',
+      (tester) async {
+    final session = MacDisplaySession();
+    final plan = MacDisplayPlan(mode: MacScreenMode.dynamic);
+    final log = <String>[];
+    final event = {
+      'mac_display_status': 'dynamic',
+      'mac_display_ids': '[4]',
+      'mac_virtual_hdr': 'false',
+      'mac_virtual_hdr_available': 'true'
+    };
+    session.start(event, plan.encode(area), area, log.add);
+    plan.hdr = true;
+    final saved = plan.encode(area);
+    expect(session.save(saved, area), true);
+    expect(jsonDecode(log.single)['hdr'], true);
+    session.retryOnNextChange();
+    session.resize(const Size(1640, 900));
+    await tester.pump(const Duration(seconds: 1));
+    expect(jsonDecode(log.last)['hdr'], false);
+    expect(MacDisplayPlan.decode(saved)!.hdr, true);
+    session.start(event, saved, const Size(1620, 900), log.add);
+    await tester.pump(const Duration(seconds: 1));
+    expect(session.hdrUnavailable, false);
+    expect(jsonDecode(log.last)['hdr'], false);
+    session.clear();
+  });
+
   testWidgets('only a live owner sends a settled canvas and keeps lease order',
       (tester) async {
     final session = MacDisplaySession();
@@ -200,8 +256,15 @@ void main() {
     await choose('跟随本机');
     await choose('1440 × 900');
     expect(find.textContaining('2880 × 1800'), findsOneWidget);
+    final hdr = find.byType(Switch).last;
+    await tester.ensureVisible(hdr);
+    await tester.pumpAndSettle();
+    await tester.tap(hdr);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('视频仍按 SDR 传输'), findsOneWidget);
     await choose('保存');
     final stored = MacDisplayPlan.decode(saved!)!;
+    expect(stored.hdr, isTrue);
     expect(stored.screens.first.size, isNull);
     expect(stored.screens.last.size, const Size(1440, 900));
   });

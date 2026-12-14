@@ -118,7 +118,10 @@ class FfiModel with ChangeNotifier {
   void _clearMacLease() {
     if (!macDisplays.active) return;
     macDisplays.clear();
-    for (final key in ['mac_display_status', 'mac_display_ids', 'mac_physical_disconnected', 'better_display_id']) {
+    for (final key in [
+      'mac_display_status', 'mac_display_ids', 'mac_physical_disconnected',
+      'mac_virtual_hdr', 'mac_virtual_hdr_available', 'better_display_id',
+    ]) {
       cachedPeerData.peerInfo.remove(key);
     }
   }
@@ -1548,6 +1551,14 @@ class FfiModel with ChangeNotifier {
         if (!isCache && !_isMonitorWindow && saved.isNotEmpty) {
           final notice = macDisplayNotice(macDisplays.status);
           if (notice != null) showToast(notice);
+          if (macDisplays.active) {
+            final plan = MacDisplayPlan.decode(saved);
+            final warnings = [
+              if (macDisplays.hdrUnavailable && plan?.hdr == true) '虚拟屏 HDR 未启用，已使用 SDR。',
+              if (!macDisplays.disconnected && plan?.disconnect == true) '远端物理屏仍连接，请检查显示助手和 BetterDisplay。',
+            ];
+            if (warnings.isNotEmpty) showToast(warnings.join('\n'));
+          }
         }
       }
       final linkedId = int.tryParse(evt['better_display_id']?.toString() ?? '');
@@ -1911,6 +1922,15 @@ class FfiModel with ChangeNotifier {
     } else {
       try {
         final updateJson = json.decode(updateData) as Map<String, dynamic>;
+        final hdr = updateJson['mac_virtual_hdr'];
+        if (macDisplays.active && hdr is bool && updateJson['mac_display_update_failed'] == false) {
+          final changed = macDisplays.hdrActive != hdr;
+          macDisplays.hdrActive = hdr;
+          cachedPeerData.peerInfo['mac_virtual_hdr'] = hdr.toString();
+          if (changed && macDisplays.canUpdate) {
+            showToast(hdr ? '远端虚拟屏 HDR 已开启，视频仍按 SDR 传输。' : '远端虚拟屏已切回 SDR。');
+          }
+        }
         if (macDisplays.canUpdate && updateJson['mac_display_update_failed'] == true) {
           macDisplays.retryOnNextChange();
           showToast('远端未能应用显示设置，请检查显示助手或重新连接。');

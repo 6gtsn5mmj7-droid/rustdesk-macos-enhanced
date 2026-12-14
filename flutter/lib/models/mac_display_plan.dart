@@ -127,6 +127,7 @@ class MacDisplayPlan {
   bool vertical;
   bool disconnect;
   bool followWindow;
+  bool hdr;
 
   MacDisplayPlan({
     this.mode = MacScreenMode.preset,
@@ -134,6 +135,7 @@ class MacDisplayPlan {
     this.vertical = false,
     this.disconnect = true,
     this.followWindow = true,
+    this.hdr = false,
   }) : screens = screens ?? [MacScreenChoice()];
 
   bool get dynamicMode => mode == MacScreenMode.dynamic;
@@ -153,7 +155,7 @@ class MacDisplayPlan {
           'screens': screens.map((s) => s.request(area)).toList(),
           'vertical': vertical,
           'disconnect': disconnect,
-          'hdr': false,
+          'hdr': hdr,
         },
       };
 
@@ -161,6 +163,7 @@ class MacDisplayPlan {
   String encode(Size area) => jsonEncode({
         'request': request(area),
         'screens': screens.map((s) => s.toJson()).toList(),
+        'hdr': hdr,
         'followWindow': followWindow,
         'vertical': vertical,
         'disconnect': disconnect,
@@ -176,6 +179,7 @@ class MacDisplayPlan {
       if (screens is! List ||
           screens.isEmpty ||
           screens.length > 3 ||
+          (data.containsKey('hdr') && data['hdr'] is! bool) ||
           data['followWindow'] is! bool ||
           data['vertical'] is! bool ||
           data['disconnect'] is! bool ||
@@ -193,6 +197,7 @@ class MacDisplayPlan {
         vertical: data['vertical'],
         disconnect: data['disconnect'],
         followWindow: data['followWindow'],
+        hdr: data['hdr'] == true,
       );
     } on FormatException {
       return null;
@@ -206,6 +211,8 @@ class MacDisplaySession {
   String status = '';
   List<int> ids = const [];
   bool disconnected = false;
+  bool hdrActive = false;
+  bool hdrUnavailable = false;
   Timer? _timer;
   MacDisplayPlan? _plan;
   String? _lastRequest;
@@ -226,6 +233,8 @@ class MacDisplaySession {
     status = '';
     ids = const [];
     disconnected = false;
+    hdrActive = false;
+    hdrUnavailable = false;
   }
 
   void start(
@@ -249,16 +258,24 @@ class MacDisplaySession {
     } on FormatException {
       return;
     }
-    if (!active || send == null) return;
+    if (!active) return;
+    hdrActive = event['mac_virtual_hdr'] == 'true';
     final plan = MacDisplayPlan.decode(saved);
     if (plan == null ||
         !plan.dynamicMode ||
         plan.screens.length != ids.length) {
       return;
     }
+    hdrUnavailable = !hdrActive && event['mac_virtual_hdr_available'] != 'true';
+    if (send == null) return;
+    // Preserve the preference for a future login. Older agents must still
+    // receive normal SDR canvas updates after a capability fallback.
+    plan.hdr = hdrActive;
     _plan = plan;
     _send = send;
-    _lastRequest = jsonEncode(jsonDecode(saved)['request']);
+    final sent = jsonDecode(saved)['request'] as Map<String, dynamic>;
+    sent['hdr'] = hdrActive;
+    _lastRequest = jsonEncode(sent);
     if (plan.usesLocal && !plan.followWindow) {
       macVisibleArea().then((area) {
         if (area != null && identical(_plan, plan)) _submit(area);
@@ -278,6 +295,7 @@ class MacDisplaySession {
     _timer?.cancel();
     final plan = MacDisplayPlan.decode(saved);
     if (plan == null || !canApply(plan)) return false;
+    if (hdrUnavailable) plan.hdr = false;
     _plan = plan;
     _submit(area);
     return true;
@@ -306,7 +324,12 @@ class MacDisplaySession {
     _send?.call(value);
   }
 
-  void retryOnNextChange() => _lastRequest = null;
+  void retryOnNextChange() {
+    // Do not keep requesting a rejected HDR change on every window resize.
+    // The owner's saved preference remains intact for a future login.
+    _plan?.hdr = hdrActive;
+    _lastRequest = null;
+  }
 
   int? reconnectedIndex(int previousSlot, int previousId, List<int?> displays) {
     if (!active || previousSlot >= ids.length) return null;
@@ -329,7 +352,7 @@ String? macDisplayNotice(String status) {
     case 'busy':
       return '目标屏幕暂不可用或其他布局正在使用，已保留当前桌面。';
     case 'denied':
-      return '请检查远端配对、联动开关和控制权限，已保留当前桌面。';
+      return '请检查远端联动开关、控制权限及所选模式的配对设置。';
     case 'timeout':
     case 'failed':
       return '远端无法确认显示布局，请检查显示助手。';

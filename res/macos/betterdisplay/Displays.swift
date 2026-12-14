@@ -15,6 +15,7 @@ struct ControllerProfile: Codable, Equatable {
     var physicalTag = 0
     var autoSwitch: Bool?
     var dynamicOnly: Bool?
+    var automaticPhysical: Bool?
 
     static func validID(_ value: String) -> Bool {
         !value.isEmpty && value.utf8.count <= 128 &&
@@ -22,7 +23,7 @@ struct ControllerProfile: Codable, Equatable {
     }
 
     var complete: Bool {
-        !controller.isEmpty && (dynamicOnly == true || (virtualTag > 0 && physicalTag > 0))
+        !controller.isEmpty && (dynamicOnly == true || (virtualTag > 0 && (physicalTag > 0 || automaticPhysical == true)))
     }
 
     func validate(draft: Bool) throws {
@@ -46,18 +47,19 @@ struct Settings: Codable {
 
     init() {}
 
-    private enum CodingKeys: String, CodingKey { case profiles, drafts, enabled, disconnectPhysical, dynamicProfiles }
+    private enum CodingKeys: String, CodingKey { case profiles, drafts, enabled, disconnectPhysical, dynamicProfiles, automaticProfiles }
     private enum LegacyKeys: String, CodingKey { case controller, virtualTag, physicalTag }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         disconnectPhysical = try values.decodeIfPresent(Bool.self, forKey: .disconnectPhysical) ?? true
-        if values.contains(.profiles) {
-            profiles = try values.decode([ControllerProfile].self, forKey: .profiles)
+        let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+        if values.contains(.profiles) || !legacy.contains(.controller) {
+            profiles = try values.decodeIfPresent([ControllerProfile].self, forKey: .profiles) ?? []
             profiles += try values.decodeIfPresent([ControllerProfile].self, forKey: .dynamicProfiles) ?? []
+            profiles += try values.decodeIfPresent([ControllerProfile].self, forKey: .automaticProfiles) ?? []
         } else {
-            let legacy = try decoder.container(keyedBy: LegacyKeys.self)
             profiles = [try ControllerProfile(controller: legacy.decode(String.self, forKey: .controller),
                                               virtualTag: legacy.decode(Int.self, forKey: .virtualTag),
                                               physicalTag: legacy.decode(Int.self, forKey: .physicalTag))]
@@ -66,12 +68,14 @@ struct Settings: Codable {
         try validate()
     }
 
-    // Older agents require virtualTag > 0 in every complete profile. Keep
-    // dynamic-only rows in an optional key so a rollback can still read presets.
+    // Older agents require two positive tags for every complete pairing.
+    // Separate new row types so a rollback can still read existing presets.
     func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
         let dynamic = profiles.filter { $0.dynamicOnly == true }
-        try values.encode(profiles.filter { $0.dynamicOnly != true }, forKey: .profiles)
+        let automatic = profiles.filter { $0.dynamicOnly != true && $0.physicalTag == 0 }
+        try values.encode(profiles.filter { $0.dynamicOnly != true && $0.physicalTag > 0 }, forKey: .profiles)
+        if !automatic.isEmpty { try values.encode(automatic, forKey: .automaticProfiles) }
         if !dynamic.isEmpty { try values.encode(dynamic, forKey: .dynamicProfiles) }
         try values.encode(drafts, forKey: .drafts)
         try values.encode(enabled, forKey: .enabled)
@@ -109,6 +113,7 @@ struct Settings: Codable {
             let draft = settings.drafts.firstIndex { $0.controller == controller }.map { settings.drafts.remove(at: $0) }
             if let index = settings.profiles.firstIndex(where: { $0.controller == controller }) {
                 settings.profiles[index].dynamicOnly = nil
+                settings.profiles[index].automaticPhysical = nil
                 settings.profiles[index].virtualTag = virtualTag
                 settings.profiles[index].physicalTag = physicalTag
                 if let name { settings.profiles[index].name = name }
@@ -136,6 +141,8 @@ struct Settings: Codable {
 struct Physical: Codable {
     let tag: Int
     let uuid: String
+    var x: Int32?
+    var y: Int32?
 
     var selector: [String] { ["-type=Display", "-objectType=display", "-UUID=\(uuid)"] }
 
@@ -164,6 +171,100 @@ struct Physical: Codable {
         guard CGMainDisplayID() != 0 else { return nil }
         let id = CGDisplayGetDisplayIDFromUUID(value)
         return id != 0 && CGDisplayIsActive(id) > 0 ? id : nil
+    }
+}
+
+// BetterDisplay also lists third-party virtual devices under type=Display.
+// Never disconnect an output unless CoreDisplay positively identifies hardware.
+private typealias CopyDisplayInfo = @convention(c) (UInt32) -> Unmanaged<CFDictionary>?
+private let copyDisplayInfo: CopyDisplayInfo? = {
+    guard let library = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY | RTLD_LOCAL),
+          let fn = dlsym(library, "CoreDisplay_DisplayCreateInfoDictionary") else { return nil }
+    return unsafeBitCast(fn, to: CopyDisplayInfo.self)
+}()
+
+func isPhysicalOutput(_ id: CGDirectDisplayID) -> Bool? {
+    guard let info = copyDisplayInfo?(id)?.takeRetainedValue() as? [String: Any],
+          let virtual = info["kCGDisplayIsVirtualDevice"] as? NSNumber,
+          let airPlay = info["kCGDisplayIsAirPlay"] as? NSNumber else { return nil }
+    if virtual.boolValue || airPlay.boolValue { return false }
+    if CGDisplayVendorNumber(id) == 0x756e6b6e && CGDisplayModelNumber(id) == 0x76697274 { return false }
+    let transport = (info["kDisplayTransportType"] as? NSNumber)?.intValue ?? 0
+    guard CGDisplayIsBuiltin(id) > 0 || info["IODisplayLocation"] != nil || transport > 0 else { return nil }
+    return true
+}
+
+extension Physical {
+    static func onlineHardware(excluding virtual: [CGDirectDisplayID] = []) -> Set<CGDirectDisplayID>? {
+        guard let online = PresetIdentity.online() else { return nil }
+        var result = Set<CGDirectDisplayID>()
+        for id in online where !virtual.contains(id) {
+            guard let hardware = isPhysicalOutput(id) else { return nil }
+            if hardware { result.insert(id) }
+        }
+        return result
+    }
+
+    var onlineID: CGDirectDisplayID? {
+        guard UUID(uuidString: uuid) != nil, let key = CFUUIDCreateFromString(nil, uuid as CFString),
+              CGMainDisplayID() != 0 else { return nil }
+        let id = CGDisplayGetDisplayIDFromUUID(key)
+        return id != 0 && CGDisplayIsOnline(id) > 0 ? id : nil
+    }
+
+    // One scoped write per original UUID. Dispatch together so multiple
+    // monitors share one deadline rather than queuing a full rescan per port.
+    static func switchGroup(_ screens: [Physical], on: Bool, until end: Double) throws {
+        guard !screens.isEmpty, Set(screens.map(\.uuid)).count == screens.count,
+              screens.allSatisfy({ UUID(uuidString: $0.uuid) != nil }),
+              on || screens.allSatisfy({ screen in
+                  guard let id = screen.activeID else { return false }
+                  return isPhysicalOutput(id) == true && CGDisplayIsInMirrorSet(id) == 0
+              }) else { throw DisplayError("Physical display inventory changed") }
+        let target = on ? "on" : "off"
+        let writes = DispatchGroup()
+        let queue = DispatchQueue(label: "org.rustdesk.displays.group-results")
+        let failed = NSMutableArray()
+        for screen in screens {
+            DispatchQueue.global(qos: .userInitiated).async(group: writes) {
+                do {
+                    _ = try bd(["set"] + screen.selector + ["-connected=\(target)"],
+                               until: end - 0.3, commandLimit: 7)
+                } catch {
+                    queue.sync { failed.add(screen.tag) }
+                }
+            }
+        }
+        writes.wait()
+        // An outstanding unplug can outlive a timed-out CLI process. Do not
+        // accept a failed reconnect solely because the old state still reads on.
+        repeat {
+            if screens.allSatisfy({ on ? $0.activeID != nil : $0.onlineID == nil }) {
+                if on && failed.count > 0 { break }
+                return
+            }
+            usleep(60_000)
+        } while now() < end
+        if on, let fallback = screens.compactMap({ $0.activeID }).first {
+            // Preserve the full journal for retry, but don't leave the local
+            // user on a secondary display while waiting for an unplugged cable.
+            _ = makePrimary(fallback)
+        }
+        throw DisplayError("Could not verify all physical ports \(target)")
+    }
+
+    static func restorePositions(_ screens: [Physical]) throws {
+        guard screens.count > 1, screens.allSatisfy({ $0.x != nil && $0.y != nil }) else { return }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config
+        else { throw DisplayError("Cannot start physical layout recovery") }
+        for screen in screens {
+            guard let id = screen.activeID, let x = screen.x, let y = screen.y,
+                  CGConfigureDisplayOrigin(config, id, x, y) == .success
+            else { CGCancelDisplayConfiguration(config); throw DisplayError("Original display missing") }
+        }
+        guard CGCompleteDisplayConfiguration(config, .forSession) == .success
+        else { throw DisplayError("Cannot restore original display positions") }
     }
 }
 
@@ -231,6 +332,7 @@ struct Recovery: Codable {
     var reconnect: Physical? // Absent in older journals and until a disconnect is about to be issued.
     var onlyPhysicalDevice: Bool?
     var preset: PresetIdentity?
+    var reconnectGroup: [Physical]?
 }
 
 // WindowServer creates this "unkn"/"virt" framebuffer when the last real output disappears.
@@ -297,12 +399,22 @@ func identifiers(_ args: [String], until end: Double) throws -> [[String: Any]] 
 
 func physicalDisplays(until end: Double) throws -> [Physical] {
     let objects = try identifiers(["-type=Display", "-objectType=display"], until: end)
-    return objects.compactMap { record in
-        guard let tag = Int(record["tagID"] as? String ?? ""),
-              let uuid = record["UUID"] as? String else { return nil }
-        let screen = Physical(tag: tag, uuid: uuid)
-        return screen.activeID != nil ? screen : nil
+    var screens = [Physical]()
+    for record in objects {
+        guard let tag = Int(record["tagID"] as? String ?? ""), tag > 0,
+              let uuid = record["UUID"] as? String else { continue }
+        var screen = Physical(tag: tag, uuid: uuid)
+        guard let id = screen.activeID, isPhysicalOutput(id) == true else { continue }
+        let origin = CGDisplayBounds(id).origin
+        screen.x = Int32(origin.x)
+        screen.y = Int32(origin.y)
+        screens.append(screen)
     }
+    guard let online = Physical.onlineHardware(),
+          online == Set(screens.compactMap(\.activeID)), online.count == screens.count,
+          Set(screens.map(\.uuid)).count == screens.count
+    else { throw DisplayError("Incomplete physical display inventory") }
+    return screens
 }
 
 func makePrimary(_ id: CGDirectDisplayID) -> Bool {
@@ -360,7 +472,8 @@ final class Displays {
                 guard try bd(["get", "-type=VirtualScreen"] + virtual + ["-identifier=tagID"], until: end) == String(settings.virtualTag)
                 else { throw DisplayError("Configured virtual screen definition is unavailable") }
                 let screens = try physicalDisplays(until: end)
-                guard let managed = screens.first(where: { $0.tag == settings.physicalTag }),
+                guard let managed = screens.first(where: { $0.tag == settings.physicalTag }) ??
+                        screens.first(where: { $0.activeID == CGMainDisplayID() }) ?? screens.first,
                       try bd(["get"] + managed.selector + ["-connected"], until: end) == "on"
                 else { throw DisplayError("Configured physical display is already offline or unavailable") }
                 return (screens, managed)
@@ -547,12 +660,19 @@ final class Displays {
               let physicalID = managed.activeID, physicalID != id
         else { throw DisplayError("Cannot verify virtual primary and physical fallback") }
         if settings.disconnectPhysical {
-            recovery.reconnect = managed
+            guard screens.allSatisfy({ $0.activeID != id }) else { throw DisplayError("Invalid preset identity") }
+            if screens.count > 1 { recovery.reconnectGroup = recovery.physical }
+            else { recovery.reconnect = managed }
             try save(recovery)
             guard stillRequested() else { throw DisplayError("Display request ended before disconnect") }
-            try managed.setConnected(false, until: end)
-            guard CGDisplayIsActive(id) > 0, CGMainDisplayID() == id
-            else { throw DisplayError("Physical display did not disconnect with virtual primary active") }
+            if screens.count > 1 {
+                try Physical.switchGroup(screens, on: false, until: end)
+            } else {
+                try managed.setConnected(false, until: end)
+            }
+            guard CGDisplayIsActive(id) > 0, CGMainDisplayID() == id,
+                  Physical.onlineHardware(excluding: [id])?.isEmpty == true
+            else { throw DisplayError("Not all physical displays disconnected with virtual primary active") }
         }
         current = (id, settings)
         return id
@@ -563,7 +683,10 @@ final class Displays {
         current = nil
         guard pending else { return }
         let saved = try JSONDecoder().decode(Recovery.self, from: Data(contentsOf: journal))
-        let end = now() + 6
+        if let group = saved.reconnectGroup {
+            try Physical.switchGroup(group, on: true, until: now() + 10)
+        }
+        let end = now() + (saved.reconnectGroup == nil ? 6 : 10)
         if let managed = saved.reconnect {
             // A timed-out set may still be in flight. Send an explicit on before retiring the journal.
             do {
@@ -609,11 +732,14 @@ final class Displays {
             throw error
         }
         if connected == "on" {
-            guard screen.activeID == id && CGMainDisplayID() == id else { throw DisplayError("Physical display went offline") }
+            guard screen.activeID == id && CGMainDisplayID() == id,
+                  saved.reconnectGroup?.allSatisfy({ $0.activeID != nil }) != false
+            else { throw DisplayError("Physical display went offline") }
             _ = try bd(["set"] + virtual + ["-connected=off"], until: end)
         }
         guard try bd(["get"] + virtual + ["-connected"], until: end) == "off",
               screen.activeID == id, CGMainDisplayID() == id else { throw DisplayError("Display recovery needs a retry") }
+        if let group = saved.reconnectGroup { try Physical.restorePositions(group) }
         try FileManager.default.removeItem(at: journal)
     }
 }
