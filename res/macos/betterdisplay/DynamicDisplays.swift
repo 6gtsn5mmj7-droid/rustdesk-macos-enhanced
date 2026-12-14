@@ -18,10 +18,31 @@ struct DynamicMode: Decodable, Equatable {
     func matches(_ id: CGDirectDisplayID) -> Bool {
         guard CGDisplayIsActive(id) > 0, CGDisplayIsInMirrorSet(id) == 0,
               let mode = CGDisplayCopyDisplayMode(id) else { return false }
+        return matches(mode)
+    }
+
+    private func matches(_ mode: CGDisplayMode) -> Bool {
         let factor = retina ? 2 : 1
         return mode.width == width && mode.height == height &&
             mode.pixelWidth == width * factor && mode.pixelHeight == height * factor &&
             abs(mode.refreshRate - Double(hz)) < 0.5
+    }
+
+    // WindowServer may keep the old backing size when enabling Retina, e.g.
+    // 1440×900 at 1× becomes 720×450 at 2×. Select only the exact new mode.
+    func selectIfAvailable(_ id: CGDirectDisplayID) throws -> Bool {
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+        guard CGDisplayIsActive(id) > 0, CGDisplayIsInMirrorSet(id) == 0,
+              let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode],
+              let mode = modes.first(where: { matches($0) }) else { return false }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config
+        else { throw DisplayError("Cannot start Retina mode selection") }
+        guard CGConfigureDisplayWithDisplayMode(config, id, mode, nil) == .success
+        else { CGCancelDisplayConfiguration(config); throw DisplayError("Cannot select exact Retina mode") }
+        guard CGCompleteDisplayConfiguration(config, .forSession) == .success
+        else { throw DisplayError("WindowServer rejected exact Retina mode") }
+        return true
     }
 }
 
@@ -156,8 +177,16 @@ final class DynamicDisplays {
     }
 
     private func waitForModes(_ request: DynamicRequest, until end: Double) throws {
+        let settle = now() + 0.2
+        var selected = Set<CGDirectDisplayID>()
         repeat {
             if verified(request) { return }
+            if now() >= settle {
+                for (screen, mode) in zip(screens, request.screens)
+                    where !selected.contains(screen.id) && !mode.matches(screen.id) {
+                    if try mode.selectIfAvailable(screen.id) { selected.insert(screen.id) }
+                }
+            }
             usleep(40_000)
         } while now() < end
         throw DisplayError("Virtual mode, Retina scale or refresh rate did not match the request")
