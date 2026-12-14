@@ -143,11 +143,11 @@ struct Physical: Codable {
         let value = connected ? "on" : "off"
         let args = ["set"] + selector + ["-connected=\(value)"]
         do {
-            _ = try bd(args, until: dynamic ? end - 0.6 : end, commandLimit: dynamic ? 5 : 3.5)
+            _ = try bd(args, until: dynamic ? end - 0.8 : end, commandLimit: dynamic ? 7 : 3.5)
         } catch {
             // A CLI timeout does not cancel a request already sent to the app.
             // Never repeat a disconnect. Check both observers before accepting it.
-            guard dynamic, now() < end, (activeID != nil) == connected else { throw error }
+            guard dynamic, now() < end else { throw error }
             NSLog("BetterDisplay: verifying physical state after %@", String(describing: error))
         }
         repeat {

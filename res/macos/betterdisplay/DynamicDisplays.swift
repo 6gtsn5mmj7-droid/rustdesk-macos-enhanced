@@ -65,7 +65,10 @@ private final class NativeScreen {
 
     init(slot: Int) throws {
         var value: UInt32 = 0
-        guard let object = RDCreateDisplay(UInt32(slot), UInt32.random(in: 1...0x00ffffff), &value)
+        // Give each slot one stable identity. Random serials accumulate offline
+        // monitors in display managers and one ColorSync profile per login.
+        let serial = 0x524400 + UInt32(slot)
+        guard let object = RDCreateDisplay(UInt32(slot), serial, &value)
         else { throw DisplayError("Native virtual displays unavailable") }
         id = value
         handle = object
@@ -260,7 +263,7 @@ final class DynamicDisplays {
         }
         guard !pending else { throw DisplayError("Dynamic recovery is pending") }
         let start = now()
-        let end = start + 8.5
+        let end = start + (turnOff ? 12.5 : 8.5)
         var (state, managed) = try prepare(physicalTag: turnOff ? profile.physicalTag : nil, until: start + 4.5)
         guard inConsoleSession() else { throw DisplayError("Console user changed") }
         try state.save(journal)

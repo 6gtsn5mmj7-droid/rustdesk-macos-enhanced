@@ -205,7 +205,10 @@ async fn request_agent(
             dynamic: Some(dynamic),
         })))
     };
-    timeout(Duration::from_secs(9), exchange)
+    // Native displays are quick, but a physical hot-unplug can take several
+    // seconds in BetterDisplay. Leave time to check the final state.
+    let budget = if disconnect { 14 } else { 9 };
+    timeout(Duration::from_secs(budget), exchange)
         .await
         .map_err(|_| "timeout")?
         .map_err(|_| "unavailable")?
