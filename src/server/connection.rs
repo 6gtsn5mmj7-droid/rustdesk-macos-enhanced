@@ -5636,6 +5636,23 @@ impl Connection<'_> {
         // But it's not necessary now and we have to consider two audio services(client, server).
         crate::audio_service::set_voice_call_input_device(None, true);
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
+        #[cfg(all(target_os = "macos", feature = "flutter", feature = "hwcodec"))]
+        if self.better_display.as_ref().is_some_and(|lease| lease.dynamic())
+            && scrap::codec::Encoder::mac_hdr_requested()
+        {
+            // A running SCStream can keep a virtual display alive while the
+            // helper waits for its removal. Stop only this closing subscriber.
+            if let Some(server) = self.server.upgrade() {
+                server.write().unwrap().capture_displays(
+                    self.inner.clone(),
+                    VideoSource::Monitor,
+                    &[],
+                    false,
+                    true,
+                );
+            }
+            video_service::notify_video_frame_fetched_by_conn_id(self.inner.id(), None);
+        }
         if lock
             && self.lock_after_session_end
             && self.keyboard
