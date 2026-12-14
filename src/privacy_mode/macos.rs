@@ -1,4 +1,4 @@
-use super::{PrivacyMode, PrivacyModeState};
+use super::{PrivacyMode, PrivacyModeState, INVALID_PRIVACY_MODE_CONN_ID};
 use hbb_common::{anyhow::anyhow, ResultType};
 
 extern "C" {
@@ -17,6 +17,19 @@ impl PrivacyModeImpl {
         Self {
             impl_key: impl_key.to_owned(),
             conn_id: 0,
+        }
+    }
+
+    fn finish_teardown(&mut self, restored_gamma: bool) {
+        // TurnOffPrivacyModeInternal removes the tap and clears the native flag
+        // even if a disappearing display rejects its old gamma table.
+        self.conn_id = INVALID_PRIVACY_MODE_CONN_ID;
+        if !restored_gamma {
+            hbb_common::throttled_log!(
+                std::time::Duration::from_secs(30),
+                warn,
+                "Privacy mode is off. Gamma restoration fell back to ColorSync."
+            );
         }
     }
 }
@@ -49,17 +62,17 @@ impl PrivacyMode for PrivacyModeImpl {
         Ok(true)
     }
 
-    fn turn_off_privacy(&mut self, conn_id: i32, _state: Option<PrivacyModeState>) -> ResultType<()> {
+    fn turn_off_privacy(
+        &mut self,
+        conn_id: i32,
+        _state: Option<PrivacyModeState>,
+    ) -> ResultType<()> {
         // Note: The `_state` parameter is intentionally ignored on macOS.
         // On Windows, it's used to notify the connection manager about privacy mode state changes
         // (see win_topmost_window.rs). macOS currently has a simpler single-mode implementation
         // without the need for such cross-component state synchronization.
         self.check_off_conn_id(conn_id)?;
-        let success = unsafe { MacSetPrivacyMode(false) };
-        if !success {
-            return Err(anyhow!("Failed to turn off privacy mode"));
-        }
-        self.conn_id = 0;
+        self.finish_teardown(unsafe { MacSetPrivacyMode(false) });
         Ok(())
     }
 
@@ -87,5 +100,23 @@ pub fn turn_off_before_lock(conn_id: i32) {
         if let Some(Err(e)) = super::turn_off_privacy(conn_id, None) {
             hbb_common::log::error!("Failed to turn off privacy mode before locking: {}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_gamma_restore_does_not_lock_out_the_next_desktop() {
+        let mut privacy = PrivacyModeImpl::new(PRIVACY_MODE_IMPL);
+        privacy.conn_id = 41;
+        assert!(privacy.turn_off_privacy(42, None).is_err());
+        assert_eq!(privacy.pre_conn_id(), 41);
+        assert!(privacy.check_on_conn_id(42).is_err());
+
+        privacy.finish_teardown(false);
+        assert_eq!(privacy.pre_conn_id(), INVALID_PRIVACY_MODE_CONN_ID);
+        assert!(!privacy.check_on_conn_id(42).unwrap());
     }
 }

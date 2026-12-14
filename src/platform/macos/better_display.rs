@@ -299,7 +299,14 @@ impl Lease {
                 dynamic: None,
             })
         };
-        timeout(Duration::from_secs(9), acquire)
+        // The helper can still be finishing an earlier restore. Keep the
+        // response open while it rolls back an unsuccessful preset switch.
+        let wait = if !login.mac_display_v1.is_empty() && header != CHECK_AUTO_SWITCH {
+            16
+        } else {
+            9
+        };
+        timeout(Duration::from_secs(wait), acquire)
             .await
             .ok()
             .flatten()
