@@ -257,6 +257,31 @@ final class Displays {
         try file.close()
     }
 
+    // A screen-sharing session can leave WindowServer waking while the first CLI query times out.
+    // Retry only the read-only checks, taking a fresh inventory before recording any recovery state.
+    private func readyDisplays(_ settings: DisplayLayout, until end: Double) throws -> ([Physical], Physical) {
+        let virtual = select(settings.virtualTag, definition: true)
+        var reported = false
+        while true {
+            do {
+                guard try bd(["get", "-type=VirtualScreen"] + virtual + ["-identifier=tagID"], until: end) == String(settings.virtualTag)
+                else { throw DisplayError("Configured virtual screen definition is unavailable") }
+                let screens = try physicalDisplays(until: end)
+                guard let managed = screens.first(where: { $0.tag == settings.physicalTag }),
+                      try bd(["get"] + managed.selector + ["-connected"], until: end) == "on"
+                else { throw DisplayError("Configured physical display is already offline or unavailable") }
+                return (screens, managed)
+            } catch {
+                guard now() + 0.25 < end else { throw error }
+                if !reported {
+                    NSLog("BetterDisplay: retrying display checks after %@", String(describing: error))
+                    reported = true
+                }
+                usleep(250_000)
+            }
+        }
+    }
+
     func acquire(_ settings: DisplayLayout) throws -> CGDirectDisplayID {
         if let current {
             guard current.settings == settings else { throw DisplayError("Display settings changed during the current lease") }
@@ -266,14 +291,11 @@ final class Displays {
             return id
         }
         guard !pending else { throw DisplayError("Physical display recovery is pending") }
-        let end = now() + 6
+        // RustDesk waits 9 seconds for the socket reply. Reserve time for activation and IPC.
+        let start = now()
+        let (screens, managed) = try readyDisplays(settings, until: start + 4.5)
+        let end = min(start + 7.5, now() + 6)
         let virtual = select(settings.virtualTag, definition: true)
-        guard try bd(["get", "-type=VirtualScreen"] + virtual + ["-identifier=tagID"], until: end) == String(settings.virtualTag)
-        else { throw DisplayError("Configured virtual screen definition is unavailable") }
-        let screens = try physicalDisplays(until: end)
-        guard let managed = screens.first(where: { $0.tag == settings.physicalTag }),
-              try bd(["get"] + managed.selector + ["-connected"], until: end) == "on"
-        else { throw DisplayError("Configured physical display is already offline or unavailable") }
         let original = screens.first(where: { $0.activeID == CGMainDisplayID() }) ?? managed
         pointerRestoredTo = nil
         var recovery = Recovery(virtualTag: settings.virtualTag,
