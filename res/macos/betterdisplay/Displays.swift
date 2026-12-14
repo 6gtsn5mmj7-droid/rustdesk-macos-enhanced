@@ -175,13 +175,19 @@ func bd(_ args: [String], until deadline: Double) throws -> String {
     process.arguments = args
     process.standardOutput = pipe
     process.standardError = FileHandle.nullDevice
+    let start = now()
     try process.run()
-    let end = min(deadline, now() + 1.6)
+    // On wake both the change and its readback can block past the first display notification.
+    // Keep a shared deadline so slow CLI calls cannot each extend the login.
+    let end = min(deadline, now() + 3.5)
     while process.isRunning && now() < end { usleep(15_000) }
     if process.isRunning {
         kill(process.processIdentifier, SIGKILL)
         process.waitUntilExit()
-        throw DisplayError("BetterDisplay CLI timed out")
+        throw DisplayError("BetterDisplay CLI timed out: \(args.first ?? "") \(args.last ?? "")")
+    }
+    if now() - start >= 1.6 {
+        NSLog("BetterDisplay: %@ %@ finished in %.2fs", args.first ?? "", args.last ?? "", now() - start)
     }
     guard process.terminationStatus == 0 else { throw DisplayError("BetterDisplay rejected \(args.joined(separator: " "))") }
     let output = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -294,7 +300,7 @@ final class Displays {
         // RustDesk waits 9 seconds for the socket reply. Reserve time for activation and IPC.
         let start = now()
         let (screens, managed) = try readyDisplays(settings, until: start + 4.5)
-        let end = min(start + 7.5, now() + 6)
+        let end = start + 8.5
         let virtual = select(settings.virtualTag, definition: true)
         let original = screens.first(where: { $0.activeID == CGMainDisplayID() }) ?? managed
         pointerRestoredTo = nil
@@ -346,7 +352,7 @@ final class Displays {
         current = nil
         guard pending else { return }
         let saved = try JSONDecoder().decode(Recovery.self, from: Data(contentsOf: journal))
-        let end = now() + 4
+        let end = now() + 6
         if let managed = saved.reconnect {
             // A timed-out set may still be in flight. Send an explicit on before retiring the journal.
             do {
