@@ -403,4 +403,25 @@ void main() {
       expect(saved['request']['hdr'], isFalse);
     }
   });
+
+  testWidgets('only a controlling owner can switch HDR on a live dynamic desk',
+      (tester) async {
+    final plan = MacDisplayPlan(mode: MacScreenMode.dynamic, hdr: true);
+    final session = MacDisplaySession();
+    for (final owner in [true, false]) {
+      session.start({
+        'mac_display_status': 'dynamic',
+        'mac_display_ids': '[9]',
+        'mac_virtual_hdr': 'true',
+      }, plan.encode(area), area, owner ? (_) {} : null);
+      await tester.pumpWidget(MaterialApp(home: Scaffold(
+        body: MacDisplayDialog(
+          plan: plan, screen: area, session: session, canControl: !owner,
+        ),
+      )));
+      expect(tester.widget<Switch>(find.byType(Switch).first).onChanged, isNull);
+      expect(find.textContaining('原会话窗口'), findsOneWidget);
+    }
+    session.clear();
+  });
 }

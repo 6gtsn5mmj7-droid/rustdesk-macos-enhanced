@@ -52,6 +52,7 @@ Future<void> showMacDisplaySettings(
       screen: screen,
       canvas: ffi?.inputModel.imageWidgetSize,
       session: ffi?.ffiModel.macDisplays,
+      canControl: ffi == null || (ffi.ffiModel.keyboard && !ffi.ffiModel.viewOnly),
       video: ffi?.imageModel,
       display: ffi?.ffiModel.pi.currentDisplay,
       supportsVideo: ffi == null ||
@@ -85,6 +86,7 @@ class MacDisplayDialog extends StatefulWidget {
   final Size screen;
   final Size? canvas;
   final MacDisplaySession? session;
+  final bool canControl;
   final bool supportsHDR;
   final bool supportsVideo;
   final ImageModel? video;
@@ -96,6 +98,7 @@ class MacDisplayDialog extends StatefulWidget {
     required this.screen,
     this.canvas,
     this.session,
+    this.canControl = true,
     this.supportsHDR = true,
     this.supportsVideo = true,
     this.video,
@@ -235,9 +238,14 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
     );
   }
 
+  bool get canChangeHDR =>
+      widget.session?.active != true ||
+      (widget.canControl && widget.session?.canUpdate == true);
+
   bool get canEnableHDR =>
+      canChangeHDR &&
       widget.supportsVideo &&
-      (!plan.dynamicMode ||
+      ((!plan.dynamicMode && widget.session?.active != true) ||
           (widget.supportsHDR && widget.session?.hdrUnavailable != true));
 
   List<Widget> videoOptions() {
@@ -248,7 +256,9 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
       toggle(
         '启用 HDR',
         plan.hdr,
-        canEnableHDR || plan.hdr ? (v) => setState(() => plan.hdr = v) : null,
+        canEnableHDR || (canChangeHDR && plan.hdr)
+            ? (v) => setState(() => plan.hdr = v)
+            : null,
       ),
       if (model != null && display != null)
         ListenableBuilder(
@@ -270,14 +280,13 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
   }
 
   String get videoHint {
+    if (!canChangeHDR) return '请在有控制权限的原会话窗口中切换 HDR。';
     if (!widget.supportsVideo) {
       return '远端不支持 HDR 视频，请检查系统版本、硬件和远端 RustDesk 版本。';
     }
     if (!canEnableHDR) return '当前连接不支持动态屏 HDR，请升级远端显示助手后重连。';
-    final scope = plan.dynamicMode
-        ? '同时控制动态屏和视频传输。'
-        : '仅控制视频传输，远端屏幕需已开启 HDR。';
-    return '$scope两端需 Apple 芯片、macOS 15 或更高版本，并开启硬件编解码。编码选自动或 H.265，录屏时使用 SDR。';
+    return '动态屏同步切换显示和视频传输，其他屏幕仅切换视频传输。'
+        '两端需 Apple 芯片、macOS 15 或更高版本及硬件编解码。编码选自动或 H.265，录屏时使用 SDR。';
   }
 
   List<Widget> dynamicOptions() {
