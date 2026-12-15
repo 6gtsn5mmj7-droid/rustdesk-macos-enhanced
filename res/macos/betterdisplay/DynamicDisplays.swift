@@ -224,10 +224,14 @@ final class DynamicDisplays {
         let end = now() + 4.5
         repeat {
             let main = CGMainDisplayID()
+            // RustDesk enumerates online displays. A sleeping monitor remains
+            // online even when Quartz temporarily omits it from the active list.
             let hardware = PresetIdentity.online()?.filter {
-                CGDisplayIsActive($0) > 0 && isPhysicalOutput($0) == true
+                (CGDisplayIsActive($0) > 0 || (CGDisplayIsAsleep($0) > 0 && CGDisplayIsInMirrorSet($0) == 0))
+                    && isPhysicalOutput($0) == true
             } ?? []
-            if !hardware.isEmpty { return hardware.contains(main) ? main : hardware.first }
+            if hardware.contains(main) { return main }
+            if !hardware.isEmpty { return hardware.first { CGDisplayIsActive($0) > 0 } ?? hardware.first }
             guard waitForWake else { return nil }
             usleep(200_000)
         } while now() < end
