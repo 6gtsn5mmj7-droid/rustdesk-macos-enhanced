@@ -3,8 +3,8 @@
 #import <QuartzCore/CAMetalLayer.h>
 
 // Limited-range P010, BT.2020 non-constant luminance, then ST 2084 EOTF.
-// SCK canonical HDR encodes desktop white at 203 cd/m². Use linear 2020
-// throughout and let ColorSync map the primaries to the local display.
+// SCK display capture puts desktop white at 100 cd/m² (Y10 509).
+// Using the independent-window white (203 cd/m²) halves desktop luminance.
 static NSString *const RDShader =
     @"#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -22,9 +22,9 @@ static NSString *const RDShader =
     "    float3 rgb = luma + float3(1.4746 * c.y, -0.164553 * c.x - 0.571353 * c.y, 1.8814 * c.x);\n"
     "    float3 p = pow(saturate(rgb), float3(32.0 / 2523.0));\n"
     "    float3 linear = pow(max(p - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p),\n"
-    "                        float3(16384.0 / 2610.0)) * (10000.0 / 203.0);\n"
+    "                        float3(16384.0 / 2610.0)) * (10000.0 / 100.0);\n"
     "    float peak = max(max(linear.r, linear.g), linear.b);\n"
-    "    float knee = mix(0.70, 0.90, smoothstep(1.0, 2.0, headroom)) * headroom;\n"
+    "    float knee = mix(0.80, 0.90, smoothstep(1.0, 2.0, headroom)) * headroom;\n"
     "    if (peak > knee) {\n"
     "        float span = headroom - knee;\n"
     "        float d = peak - knee;\n"
