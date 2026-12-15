@@ -150,7 +150,6 @@ class MacDisplayPlan {
   bool disconnect;
   bool followWindow;
   bool hdr;
-  bool hdrVideo;
 
   MacDisplayPlan({
     this.mode = MacScreenMode.preset,
@@ -159,7 +158,6 @@ class MacDisplayPlan {
     this.disconnect = true,
     this.followWindow = true,
     this.hdr = false,
-    this.hdrVideo = false,
   }) : screens = screens ?? [MacScreenChoice()];
 
   bool get dynamicMode => mode == MacScreenMode.dynamic;
@@ -210,7 +208,7 @@ class MacDisplayPlan {
         'request': request(area),
         'screens': screens.map((s) => s.toJson()).toList(),
         'hdr': hdr,
-        'hdrVideo': hdrVideo,
+        'hdrVideo': hdr, // Keep the video opt-in readable by older builds.
         'followWindow': followWindow,
         'vertical': vertical,
         'disconnect': disconnect,
@@ -245,8 +243,8 @@ class MacDisplayPlan {
         vertical: data['vertical'],
         disconnect: data['disconnect'],
         followWindow: data['followWindow'],
-        hdr: data['hdr'] == true,
-        hdrVideo: data['hdrVideo'] == true,
+        // A desktop-only preference predating HDR video is not a video opt-in.
+        hdr: data['hdrVideo'] == true,
       );
     } on FormatException {
       return null;
@@ -342,8 +340,22 @@ class MacDisplaySession {
   bool save(String saved, Size area) {
     _timer?.cancel();
     final plan = MacDisplayPlan.decode(saved);
-    if (plan == null || !canApply(plan)) return false;
+    if (plan == null || !canUpdate) return false;
     if (hdrUnavailable) plan.hdr = false;
+    if (!canApply(plan)) {
+      // A different layout waits for reconnect. Match the video switch on
+      // the current desktop without sending any of the pending layout.
+      final previous = _lastRequest;
+      if (previous != null && _plan?.hdr != plan.hdr) {
+        final current = jsonDecode(previous) as Map<String, dynamic>;
+        current['hdr'] = plan.hdr;
+        _plan?.hdr = plan.hdr;
+        final message = jsonEncode(current);
+        _lastRequest = message;
+        _send?.call(message);
+      }
+      return false;
+    }
     _plan = plan;
     _submit(area);
     return true;

@@ -235,19 +235,20 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
     );
   }
 
+  bool get canEnableHDR =>
+      widget.supportsVideo &&
+      (!plan.dynamicMode ||
+          (widget.supportsHDR && widget.session?.hdrUnavailable != true));
+
   List<Widget> videoOptions() {
     final model = widget.video;
     final display = widget.display;
-    final active = widget.session;
-    final supported = widget.supportsHDR && active?.hdrUnavailable != true;
     return [
       const Divider(height: 22),
       toggle(
-        'HDR 视频传输',
-        plan.hdrVideo,
-        widget.supportsVideo || plan.hdrVideo
-            ? (v) => setState(() => plan.hdrVideo = v)
-            : null,
+        '启用 HDR',
+        plan.hdr,
+        canEnableHDR || plan.hdr ? (v) => setState(() => plan.hdr = v) : null,
       ),
       if (model != null && display != null)
         ListenableBuilder(
@@ -264,31 +265,19 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
             );
           },
         ),
-      if (plan.dynamicMode) ...[
-        toggle(
-          '虚拟屏 HDR（实验性）',
-          plan.hdr,
-          supported || plan.hdr ? (v) => setState(() => plan.hdr = v) : null,
-        ),
-        if (active != null && active.active)
-          Text(active.hdrActive ? '当前虚拟屏已启用 HDR' : '当前虚拟屏使用 SDR',
-              style: hint.copyWith(
-                  color: active.hdrActive ? colors.primary : null)),
-      ],
-      Text(videoHint(supported), style: hint),
+      Text(videoHint, style: hint),
     ];
   }
 
-  String videoHint(bool virtualHDR) {
+  String get videoHint {
     if (!widget.supportsVideo) {
-      return '远端不支持 HDR 视频传输，需将两端升级到 Enhanced.11 或更新版本。';
+      return '远端不支持 HDR 视频，请检查系统版本、硬件和远端 RustDesk 版本。';
     }
-    if (plan.dynamicMode) {
-      if (!virtualHDR) return '当前连接不支持虚拟屏 HDR，请升级远端显示助手后重连。';
-      if (plan.hdrVideo && !plan.hdr) return '请同时开启虚拟屏 HDR，否则动态屏仍传输 SDR 画面。';
-      if (!plan.hdrVideo && plan.hdr) return '仅开启远端虚拟屏的 HDR，视频仍按 SDR 传输。';
-    }
-    return '两端需 Apple 芯片、macOS 15 及以上和 Enhanced.11。开启硬件编解码，编码选自动或 H.265。录屏时使用 SDR。';
+    if (!canEnableHDR) return '当前连接不支持动态屏 HDR，请升级远端显示助手后重连。';
+    final scope = plan.dynamicMode
+        ? '同时控制动态屏和视频传输。'
+        : '仅控制视频传输，远端屏幕需已开启 HDR。';
+    return '$scope两端需 Apple 芯片、macOS 15 或更高版本，并开启硬件编解码。编码选自动或 H.265，录屏时使用 SDR。';
   }
 
   List<Widget> dynamicOptions() {
@@ -446,15 +435,17 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
     final session = widget.session;
     if (session == null) {
       return plan.dynamicMode && plan.hdr
-          ? '下次连接时生效。虚拟屏 HDR 需要远端显示助手 Agent.14 或更新版本。'
+          ? '下次连接时生效。动态屏 HDR 需要显示助手 14 或更高版本，广色域需要显示助手 16 或更高版本。'
           : '下次连接时生效，动态屏需要远端 Enhanced.8 和显示助手 Agent.12。';
     }
     if (session.canApply(plan)) {
-      return widget.supportsHDR && !session.hdrUnavailable
+      return canEnableHDR
           ? '本次会话可调整尺寸、缩放、Retina、HDR、刷新率和排列。'
           : '本次会话可调整尺寸、缩放、Retina、刷新率和排列。';
     }
-    return '视频传输设置可立即应用，屏幕方案下次连接时生效。';
+    return canEnableHDR
+        ? 'HDR 设置可立即应用，屏幕方案下次连接时生效。'
+        : '屏幕方案下次连接时生效。';
   }
 
   @override

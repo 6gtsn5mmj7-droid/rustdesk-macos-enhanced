@@ -207,19 +207,26 @@ void main() {
     session.clear();
   });
 
-  test('video opt-in is local and independent of the desktop HDR flag', () {
+  test('one HDR preference follows the explicit video choice in older plans', () {
     final plan = MacDisplayPlan(mode: MacScreenMode.dynamic, hdr: true);
     final old = jsonDecode(plan.encode(area)) as Map<String, dynamic>;
     old.remove('hdrVideo');
-    expect(MacDisplayPlan.decode(jsonEncode(old))!.hdrVideo, false);
+    expect(MacDisplayPlan.decode(jsonEncode(old))!.hdr, false);
     old['hdrVideo'] = 'true';
     expect(MacDisplayPlan.decode(jsonEncode(old)), isNull);
-    plan.hdrVideo = true;
-    for (final mode in MacScreenMode.values) {
-      plan.mode = mode;
-      final saved = MacDisplayPlan.decode(plan.encode(area))!;
-      expect(saved.hdrVideo, true);
-      expect(saved.request(area).containsKey('hdrVideo'), false);
+    for (final enabled in [true, false]) {
+      old['hdrVideo'] = enabled;
+      old['hdr'] = old['request']['hdr'] = !enabled;
+      final migrated = MacDisplayPlan.decode(jsonEncode(old))!;
+      expect(migrated.hdr, enabled);
+      for (final mode in MacScreenMode.values) {
+        migrated.mode = mode;
+        final saved = jsonDecode(migrated.encode(area));
+        expect(saved['hdrVideo'], enabled);
+        expect(saved['hdr'], enabled);
+        expect(saved['request'].containsKey('hdrVideo'), false);
+        expect(saved['request']['hdr'], migrated.dynamicMode ? enabled : null);
+      }
     }
   });
 
@@ -238,7 +245,7 @@ void main() {
     expect(images.hasMacHDR(model.pi), false);
     await tester.pumpWidget(MaterialApp(home: Scaffold(
       body: MacDisplayDialog(
-        plan: MacDisplayPlan(mode: MacScreenMode.physical, hdrVideo: true),
+        plan: MacDisplayPlan(mode: MacScreenMode.physical, hdr: true),
         screen: area, video: images, display: 1,
       ),
     )));
@@ -314,9 +321,16 @@ void main() {
     expect(request['screens'].last['width'], 1440);
     plan.disconnect = false;
     expect(session.save(plan.encode(area), area), isFalse);
+    expect(messages, hasLength(1));
+    plan.hdr = true;
+    session.start({...info, 'mac_virtual_hdr_available': 'true'}, saved, area,
+        messages.add);
+    expect(session.save(plan.encode(area), area), isFalse);
+    expect(jsonDecode(messages.last),
+        {...jsonDecode(saved)['request'] as Map, 'hdr': true});
     session.start(info, saved, const Size(1320, 750), null);
     await tester.pump(const Duration(seconds: 1));
-    expect(messages, hasLength(1));
+    expect(messages, hasLength(2));
     session.clear();
   });
 
@@ -353,22 +367,40 @@ void main() {
     await choose('跟随本机');
     await choose('1440 × 900');
     expect(find.textContaining('2880 × 1800'), findsOneWidget);
-    final hdr = find.byType(Switch).at(1);
+    expect(find.text('启用 HDR'), findsOneWidget);
+    expect(find.text('HDR 视频传输'), findsNothing);
+    expect(find.text('虚拟屏 HDR（实验性）'), findsNothing);
+    final hdr = find.byType(Switch).first;
     await tester.ensureVisible(hdr);
     await tester.pumpAndSettle();
     await tester.tap(hdr);
     await tester.pumpAndSettle();
-    expect(find.textContaining('视频仍按 SDR 传输'), findsOneWidget);
-    final video = find.byType(Switch).first;
-    await tester.ensureVisible(video);
-    await tester.pumpAndSettle();
-    await tester.tap(video);
-    await tester.pumpAndSettle();
     await choose('保存');
     final stored = MacDisplayPlan.decode(saved!)!;
     expect(stored.hdr, isTrue);
-    expect(stored.hdrVideo, isTrue);
+    expect(jsonDecode(saved!)['hdrVideo'], isTrue);
+    expect(jsonDecode(saved!)['request']['hdr'], isTrue);
     expect(stored.screens.first.size, isNull);
     expect(stored.screens.last.size, const Size(1440, 900));
+  });
+
+  testWidgets('HDR can be turned off even when either capability is missing',
+      (tester) async {
+    for (final video in [false, true]) {
+      final plan = MacDisplayPlan(mode: MacScreenMode.dynamic, hdr: true);
+      await tester.pumpWidget(MaterialApp(home: Scaffold(
+        body: MacDisplayDialog(
+          plan: plan, screen: area, supportsVideo: video, supportsHDR: !video,
+        ),
+      )));
+      final hdr = find.byType(Switch).first;
+      expect(tester.widget<Switch>(hdr).value, isTrue);
+      await tester.tap(hdr);
+      await tester.pumpAndSettle();
+      expect(tester.widget<Switch>(hdr).onChanged, isNull);
+      final saved = jsonDecode(plan.encode(area));
+      expect(saved['hdrVideo'], isFalse);
+      expect(saved['request']['hdr'], isFalse);
+    }
   });
 }

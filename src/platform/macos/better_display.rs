@@ -174,7 +174,10 @@ pub(crate) fn configure_login(login: &mut LoginRequest, saved: &str) {
         let Some(text) = request.payload(None) else {
             return;
         };
-        login.mac_virtual_hdr = request.hdr();
+        // Match the video opt-in even when an older client cached a split
+        // preference. Never change HDR mode on a physical or preset display.
+        login.mac_virtual_hdr =
+            matches!(request, Request::Dynamic { .. }) && value["hdrVideo"] == true;
         login.request_better_display = matches!(request, Request::Preset {});
         login.mac_display_points =
             matches!(request, Request::Dynamic {screens, ..} if screens.len() > 1);
@@ -602,6 +605,11 @@ mod tests {
         let text = DYNAMIC.replace(r#""hdr":false"#, r#""hdr":true"#);
         let mut login = LoginRequest::new();
         configure_login(&mut login, &format!(r#"{{"request":{text}}}"#));
+        assert!(!login.mac_virtual_hdr);
+        configure_login(
+            &mut login,
+            &format!(r#"{{"request":{DYNAMIC},"hdrVideo":true}}"#),
+        );
         assert!(login.mac_virtual_hdr);
         let request = Request::parse(&login.mac_display_v1).unwrap();
         assert!(!request.hdr());
@@ -610,6 +618,11 @@ mod tests {
         assert_eq!(local["hdr"], true);
         assert_eq!(local["reportHDR"], true);
         assert!(!login.mac_display_v1.contains("reportHDR"));
+        configure_login(
+            &mut login,
+            r#"{"request":{"mode":"physical"},"hdrVideo":true}"#,
+        );
+        assert!(!login.mac_virtual_hdr);
         let msg = update_message(text).unwrap();
         assert!(msg.misc().mac_virtual_hdr);
         assert!(!Request::parse(msg.misc().mac_display_update_v1())
