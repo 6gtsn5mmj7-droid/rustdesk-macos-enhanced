@@ -21,6 +21,10 @@ pub struct Config {
 impl Config {
     /// Don't forget to CFRelease this!
     pub fn build(self) -> CFDictionaryRef {
+        self.build_with_srgb(false)
+    }
+
+    pub(super) fn build_with_srgb(self, srgb: bool) -> CFDictionaryRef {
         unsafe {
             let throttle = CFNumberCreate(
                 ptr::null_mut(),
@@ -33,30 +37,48 @@ impl Config {
                 &self.queue_length as *const _ as *const c_void,
             );
 
-            let keys: [CFStringRef; 4] = [
+            // Quartz otherwise returns display-native P3 bytes. The 8-bit
+            // encoder and SDR clients interpret those bytes as sRGB.
+            let space = if srgb {
+                CGColorSpaceCreateWithName(kCGColorSpaceSRGB)
+            } else {
+                ptr::null_mut()
+            };
+            let keys = [
                 kCGDisplayStreamShowCursor,
                 kCGDisplayStreamPreserveAspectRatio,
                 kCGDisplayStreamMinimumFrameTime,
                 kCGDisplayStreamQueueDepth,
+                kCGDisplayStreamColorSpace,
             ];
-            let values: [*mut c_void; 4] = [
+            let values = [
                 cfbool(self.cursor),
                 cfbool(self.letterbox),
                 throttle,
                 queue_length,
+                space,
             ];
 
             let res = CFDictionaryCreate(
                 ptr::null_mut(),
                 keys.as_ptr(),
                 values.as_ptr(),
-                4,
+                if space.is_null() { 4 } else { 5 },
                 &kCFTypeDictionaryKeyCallBacks,
                 &kCFTypeDictionaryValueCallBacks,
             );
 
             CFRelease(throttle);
             CFRelease(queue_length);
+            if !space.is_null() {
+                CFRelease(space);
+            } else if srgb {
+                hbb_common::throttled_log!(
+                    std::time::Duration::from_secs(60),
+                    warn,
+                    "sRGB unavailable, using display-native SDR capture"
+                );
+            }
 
             res
         }

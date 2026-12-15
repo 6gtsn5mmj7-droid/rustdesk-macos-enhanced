@@ -69,8 +69,10 @@ void *RDCreateDisplay(uint32_t slot, uint32_t serial, uint32_t *displayID) {
         desc.maxPixelsWide = 6144;
         desc.maxPixelsHigh = 3840;
         desc.sizeInMillimeters = CGSizeMake(345, 216);
-        desc.redPrimary = CGPointMake(.64, .33);
-        desc.greenPrimary = CGPointMake(.30, .60);
+        // Display P3, D65. Browsers clip wide colors to the advertised gamut
+        // before capture. Primaries stay fixed across live HDR mode changes.
+        desc.redPrimary = CGPointMake(.68, .32);
+        desc.greenPrimary = CGPointMake(.265, .69);
         desc.bluePrimary = CGPointMake(.15, .06);
         desc.whitePoint = CGPointMake(.3127, .3290);
         id<RDScreen> result = [(id<RDScreen>)[screen alloc] initWithDescriptor:desc];

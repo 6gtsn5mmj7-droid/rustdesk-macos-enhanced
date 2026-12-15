@@ -162,6 +162,11 @@ extern "C" {
     pub static kCGDisplayStreamPreserveAspectRatio: CFStringRef;
     pub static kCGDisplayStreamMinimumFrameTime: CFStringRef;
     pub static kCGDisplayStreamQueueDepth: CFStringRef;
+    pub static kCGDisplayStreamColorSpace: CFStringRef;
+    pub static kCGColorSpaceSRGB: CFStringRef;
+    pub fn CGColorSpaceCreateWithName(name: CFStringRef) -> *mut c_void;
+    pub fn CGDisplayVendorNumber(display: u32) -> u32;
+    pub fn CGDisplayModelNumber(display: u32) -> u32;
 
     pub fn CGDisplayStreamCreateWithDispatchQueue(
         display: u32,

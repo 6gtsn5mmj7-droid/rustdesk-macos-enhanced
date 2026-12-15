@@ -52,7 +52,11 @@ impl Capturer {
         };
 
         let stream = unsafe {
-            let config = config.build();
+            // Limit the SDR conversion to our virtual displays (NativeDisplay.m).
+            let srgb = format == PixelFormat::Argb8888
+                && CGDisplayVendorNumber(display.id()) == 0xf0ed
+                && CGDisplayModelNumber(display.id()) == 0x5244;
+            let config = config.build_with_srgb(srgb);
             let stream = CGDisplayStreamCreateWithDispatchQueue(
                 display.id(),
                 width,
