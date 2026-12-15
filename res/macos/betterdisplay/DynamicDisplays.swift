@@ -105,6 +105,7 @@ private struct DynamicJournal: Codable {
     var reconnect: Physical?
     var reconnectGroup: [Physical]?
     var onlyPhysicalDevice = false
+    var disconnectBeforeVirtual: Bool?
 
     init() throws {
         var count: UInt32 = 0
@@ -290,9 +291,30 @@ final class DynamicDisplays {
             state.onlyPhysicalDevice = (try? bd(["get", "-type=Display", "-objectType=display",
                                                  "-identifier=tagID"], until: end)) == String(ports[0].tag)
         }
+        // Adding a virtual desktop first can make WindowServer load an SDR
+        // link mode for the mixed display set, before we even change primary.
+        // Only cross a headless interval for a single, recoverable HDR port
+        // when BetterDisplay already allows disconnecting the last display.
+        if state.onlyPhysicalDevice, state.original.count == 1, let port = ports.first,
+           let id = port.activeID, id == CGMainDisplayID(), PresetIdentity.online() == [id],
+           CGDisplayIsBuiltin(id) == 0, RDDisplayHDRState(id) == 1,
+           CFPreferencesCopyAppValue("displayAllowDisconnectAll" as CFString,
+                                     "pro.betterdisplay.BetterDisplay" as CFString) as? Bool == true {
+            state.reconnect = port
+            state.disconnectBeforeVirtual = true
+        }
         guard stillRequested() else { throw DisplayError("Display request ended") }
         try state.save(journal)
         original = state.original
+        if let port = state.reconnect {
+            guard stillRequested(), now() + 2 < end, let id = port.activeID,
+                  id == CGMainDisplayID(), PresetIdentity.online() == [id],
+                  isPhysicalOutput(id) == true, CGDisplayIsInMirrorSet(id) == 0
+            else { throw DisplayError("Physical desktop changed before disconnect") }
+            try Physical.switchGroup([port], on: false, until: end - 2)
+            guard stillRequested(), port.onlineID == nil, Physical.onlineHardware()?.isEmpty == true
+            else { throw DisplayError("Cannot confirm physical disconnect before virtual activation") }
+        }
         for (index, mode) in request.screens.enumerated() {
             let screen = try NativeScreen(slot: index + 1)
             screens.append(screen)
@@ -300,7 +322,10 @@ final class DynamicDisplays {
         }
         try waitForModes(request, until: end)
         try arrange(request, until: end)
-        if !ports.isEmpty {
+        if state.disconnectBeforeVirtual == true {
+            guard stillRequested(), verified(request), CGMainDisplayID() == screens.first?.id
+            else { throw DisplayError("Virtual desktop unavailable after physical disconnect") }
+        } else if !ports.isEmpty {
             guard ports.allSatisfy({ port in
                 guard let id = port.activeID else { return false }
                 return !ids.contains(id) && isPhysicalOutput(id) == true && CGDisplayIsInMirrorSet(id) == 0
@@ -317,6 +342,8 @@ final class DynamicDisplays {
                 try Physical.switchGroup(ports, on: false, until: end)
             }
             try arrange(request, until: end)
+        }
+        if !ports.isEmpty {
             guard ports.allSatisfy({ $0.onlineID == nil }),
                   Physical.onlineHardware(excluding: ids)?.isEmpty == true
             else { throw DisplayError("Physical output still online or type unknown") }
@@ -367,13 +394,22 @@ final class DynamicDisplays {
     }
 
     private func reconnectOriginal(_ screen: Physical, state: DynamicJournal, until end: Double) throws {
-        // Avoid holding the mixed layout in SDR while BetterDisplay scans
-        // profiles. Only take this path for a known offline, single original
-        // and live native screens. A pending unplug still needs a confirmed on.
+        // A pending unplug still needs a confirmed on. Otherwise avoid
+        // waiting for BetterDisplay's profile scan once Quartz is ready.
         guard state.original.count == 1, state.original[0].uuid == screen.uuid,
-              screen.activeID == nil, !screens.isEmpty else {
+              screen.activeID == nil, !screens.isEmpty || state.disconnectBeforeVirtual == true else {
             try screen.setConnected(true, until: end, dynamic: true)
             return
+        }
+        // Restore the same single-display configuration in reverse. Never
+        // wait indefinitely to reconnect if WindowServer delays removal.
+        if state.disconnectBeforeVirtual == true, screen.onlineID == nil,
+           let online = PresetIdentity.online(), Set(online) == Set(ids) {
+            let deadline = now() + 1
+            screens.removeAll()
+            while online.contains(where: { CGDisplayIsOnline($0) > 0 }) && now() < deadline {
+                usleep(20_000)
+            }
         }
         _ = try bd(["set"] + screen.selector + ["-connected=on"], until: end, commandLimit: 7)
         repeat {
@@ -390,6 +426,7 @@ final class DynamicDisplays {
         current = nil
         owner = nil
         let state = try JSONDecoder().decode(DynamicJournal.self, from: Data(contentsOf: journal))
+        let old = ids
         let end = now() + 8.5
         if let group = state.reconnectGroup {
             // A lost link must not strand other restored screens as secondaries.
@@ -420,7 +457,6 @@ final class DynamicDisplays {
             (state.reconnect != nil && state.reconnect?.activeID == nil) {
             throw DisplayError("Physical display changed before virtual display removal")
         }
-        let old = ids
         screens.removeAll()
         while old.contains(where: { CGDisplayIsOnline($0) > 0 }) && now() < removalEnd { usleep(40_000) }
         guard !old.contains(where: { CGDisplayIsOnline($0) > 0 }), CGDisplayIsActive(first) > 0

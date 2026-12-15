@@ -1,4 +1,4 @@
-// Controller-side transport for Karabiner's opt-in left modifier rule.
+// Controller-side transport for native Mac chords and opt-in Karabiner carriers.
 // All input state is confined to the main run loop and the owning canvas.
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
@@ -8,6 +8,7 @@
 
 using LeftKeySender = bool (*)(uint16_t, uint32_t, uint8_t, bool, bool);
 static LeftKeySender sender;
+static bool useCarriers;
 static uint8_t held;
 static constexpr uint8_t control = 1, option = 2, command = 4, shift = 8;
 static constexpr uint8_t physicalCode = 16; // Select stock Map encoding on both key edges.
@@ -122,15 +123,38 @@ extern "C" void MacResetLeftModifiers() {
 
 extern "C" void MacStopLeftModifiers() {
     if (!sender) return;
-    setKarabinerVariable(false);
+    if (useCarriers) setKarabinerVariable(false);
     MacResetLeftModifiers();
     sender = nullptr;
 }
 
 extern "C" void MacStartLeftModifiers(LeftKeySender callback) {
-    if (![NSUserDefaults.standardUserDefaults boolForKey:@"RustDeskForwardLeftModifiers"]) return;
+    if (sender) return;
     sender = callback;
-    setKarabinerVariable(true);
+    useCarriers = [NSUserDefaults.standardUserDefaults boolForKey:@"RustDeskForwardLeftModifiers"];
+    if (useCarriers) setKarabinerVariable(true);
+}
+
+// Only the main keyboard block (through Escape) has an unambiguous Fn
+// modifier. Function and navigation keys carry SecondaryFn intrinsically.
+static bool nativeFn(CGKeyCode code, CGEventFlags flags) {
+    return code <= kVK_Escape && (flags & kCGEventFlagMaskSecondaryFn);
+}
+
+extern "C" bool MacSessionShortcut(CGKeyCode code, CGEventFlags flags) {
+    return code == kVK_F11 || nativeFn(code, flags) || (code <= kVK_Escape && keys.count(code));
+}
+
+// A Session tap timeout must not drop the HID tap's Karabiner carriers.
+extern "C" void MacResetSessionShortcuts() {
+    for (auto it = keys.begin(); it != keys.end();) {
+        if (it->second.encoding == physicalCode && (it->first <= kVK_Escape || it->first == kVK_F11)) {
+            if (!it->second.released) sender(it->first, 0, held | physicalCode, false, true);
+            it = keys.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 extern "C" bool MacConsumeLeftKey(CGEventType type, CGEventRef event) {
@@ -144,8 +168,9 @@ extern "C" bool MacConsumeLeftKey(CGEventType type, CGEventRef event) {
     }
     const auto code = static_cast<CGKeyCode>(CGEventGetIntegerValueField(event,kCGKeyboardEventKeycode));
     const bool down = type == kCGEventKeyDown;
-    const uint8_t real = realModifiers(CGEventGetFlags(event));
-    if (code == kVK_F20) {
+    const auto flags = CGEventGetFlags(event);
+    const uint8_t real = realModifiers(flags);
+    if (useCarriers && code == kVK_F20) {
         if (down) {
             if (globe == Globe::up && !CGEventGetIntegerValueField(event,kCGKeyboardEventAutorepeat)) {
                 globeDownAt = eventTime(event);
@@ -165,7 +190,7 @@ extern "C" bool MacConsumeLeftKey(CGEventType type, CGEventRef event) {
         return true;
     }
     if (!down && globe == Globe::tapCandidate) globe = Globe::held;
-    const uint8_t bit = modifierBit(code);
+    const uint8_t bit = useCarriers ? modifierBit(code) : 0;
     if (bit && ((held & bit) || !(real & (control|option|command)))) {
         if (down == !!(held & bit)) return true;
         if (down && CGEventGetIntegerValueField(event,kCGKeyboardEventAutorepeat)) return true;
@@ -181,7 +206,18 @@ extern "C" bool MacConsumeLeftKey(CGEventType type, CGEventRef event) {
     }
     auto existing = keys.find(code);
     if (!down && existing != keys.end()) {
-        if (!existing->second.released) sender(code,existing->second.character,held|real|existing->second.encoding,false,true);
+        const auto &key = existing->second;
+        // A driver can repeat its synthetic Control/Option flags even on up.
+        // Retain only independently held modifiers for this gesture.
+        uint8_t remaining = real;
+        if (code == kVK_F11 && key.encoding == physicalCode) {
+            const auto hid = kCGEventSourceStateHIDSystemState;
+            if (!CGEventSourceKeyState(hid,kVK_Control) && !CGEventSourceKeyState(hid,kVK_RightControl))
+                remaining &= ~control;
+            if (!CGEventSourceKeyState(hid,kVK_Option) && !CGEventSourceKeyState(hid,kVK_RightOption))
+                remaining &= ~option;
+        }
+        if (!key.released) sender(code,key.character,held|remaining|key.encoding,false,true);
         keys.erase(existing);
         // Stock rdev clears SecondaryFn on navigation/function key-up. Reassert
         // Fn for the next chord even if the operator keeps holding Globe.
@@ -191,10 +227,20 @@ extern "C" bool MacConsumeLeftKey(CGEventType type, CGEventRef event) {
         return true;
     }
     if (existing != keys.end() && existing->second.released) return true;
-    if (!down || (!held && globe == Globe::up)) return false;
+    const bool fn = nativeFn(code, flags);
+    const bool controlOptionF11 = code == kVK_F11 && (held | real) == (control | option);
+    const bool native = fn || controlOptionF11;
+    // A repeat belongs to the path that took the initial press. Do not
+    // switch paths or type a bare character if the modifier is lifted first.
+    if (down && (code <= kVK_Escape || code == kVK_F11) &&
+        CGEventGetIntegerValueField(event,kCGKeyboardEventAutorepeat)) {
+        if (existing == keys.end()) return false;
+        if (existing->second.encoding == physicalCode && !native) return true;
+    }
+    if (!down || (!held && globe == Globe::up && !native)) return false;
     const bool controlArrow = ((held | real) & control) &&
         (code == kVK_UpArrow || code == kVK_DownArrow || code == kVK_LeftArrow || code == kVK_RightArrow);
-    uint8_t encoding = controlArrow ? physicalCode : 0;
+    uint8_t encoding = (controlArrow || native) ? physicalCode : 0;
     if (globe != Globe::up) encoding = globeCode;
     if (existing != keys.end()) encoding = existing->second.encoding;
     if (encoding == globeCode && globe != Globe::forwarded) {
@@ -211,7 +257,9 @@ extern "C" bool MacConsumeLeftKey(CGEventType type, CGEventRef event) {
         // Keep that choice on key-up even if Ctrl is pressed meanwhile.
         if (((held|real) & (control|command)) && text.length == 1) character = [text characterAtIndex:0];
     }
-    if (!sender(code,character,held|real|encoding,true,false)) return false;
+    // Native Fn belongs to this key-down. Unlike F20, it does not require
+    // synthesizing another Fn press or waiting for a separate Fn release.
+    if (!sender(code,character,held|real|encoding|(fn ? 32 : 0),true,false)) return false;
     keys[code] = {character,false,encoding};
     return true;
 }

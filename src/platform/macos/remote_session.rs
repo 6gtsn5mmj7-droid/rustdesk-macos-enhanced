@@ -120,7 +120,7 @@ extern "C" fn forward_left_key(
     down: bool,
     cleanup: bool,
 ) -> bool {
-    use crate::flutter;
+    use crate::{flutter, keyboard::shortcuts};
     let Some(id) = OWNER.with(Cell::get) else {
         return false;
     };
@@ -128,6 +128,18 @@ extern "C" fn forward_left_key(
         return false;
     };
     if !cleanup && (id != flutter::get_cur_session_id() || !can_control_mac(&session)) {
+        return false;
+    }
+    if down
+        && code == rdev::kVK_F11
+        && mask & 15 == 3
+        && shortcuts::match_normalized(
+            "f11",
+            &[shortcuts::Modifier::Ctrl, shortcuts::Modifier::Alt],
+            &shortcuts::current(),
+        )
+        .is_some()
+    {
         return false;
     }
     let event = left_key_event(code, character, mask, down);

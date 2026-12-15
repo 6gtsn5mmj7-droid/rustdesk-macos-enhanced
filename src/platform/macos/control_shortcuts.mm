@@ -9,6 +9,8 @@ extern "C" void MacStartLeftModifiers(LeftKeySender);
 extern "C" void MacStopLeftModifiers();
 extern "C" void MacResetLeftModifiers();
 extern "C" bool MacConsumeLeftKey(CGEventType,CGEventRef);
+extern "C" bool MacSessionShortcut(CGKeyCode,CGEventFlags);
+extern "C" void MacResetSessionShortcuts();
 struct Shortcut {
     CGKeyCode key, modifier;
     CGEventFlags flag;
@@ -105,6 +107,7 @@ static CGEventRef onTap(CGEventTapProxy, CGEventType type, CGEventRef event, voi
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         controlArrows.reset();
         if (context == &arrowTap) {
+            MacResetSessionShortcuts();
             if (arrowTap) CGEventTapEnable(arrowTap, true);
             return event;
         }
@@ -115,13 +118,16 @@ static CGEventRef onTap(CGEventTapProxy, CGEventType type, CGEventRef event, voi
         if (tap) CGEventTapEnable(tap, true);
         return event;
     }
-    if (context == &arrowTap &&
-        (!event || !isArrow(CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode)))) return event;
+    if (context == &arrowTap) {
+        if (!event) return event;
+        const auto code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+        if (!isArrow(code) && !MacSessionShortcut(code, CGEventGetFlags(event))) return event;
+    }
     return consume(type, event) ? nullptr : event;
 }
 
 // Drivers can post directly to the session, after the HID tap but before
-// AppKit. Intercept arrows before the input source 1 grab drops their flags.
+// AppKit. Intercept shortcuts before the input source 1 grab drops their flags.
 static void startArrowTap() {
     arrowTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
         CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp), onTap, &arrowTap);
