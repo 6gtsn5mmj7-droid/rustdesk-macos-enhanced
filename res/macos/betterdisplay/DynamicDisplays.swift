@@ -219,14 +219,16 @@ final class DynamicDisplays {
         try waitForModes(request, until: end)
     }
 
-    static func physicalTarget(_ tag: Int) -> CGDirectDisplayID? {
+    // Read-only mode. No pairing, BetterDisplay lookup or hot-plug operation.
+    static func physicalTarget(waitForWake: Bool = false) -> CGDirectDisplayID? {
         let end = now() + 4.5
         repeat {
-            if let ports = try? physicalDisplays(until: end),
-               let target = ports.first(where: { $0.tag == tag }) ??
-                   ports.first(where: { $0.activeID == CGMainDisplayID() }) ?? ports.first {
-                return target.activeID
-            }
+            let main = CGMainDisplayID()
+            let hardware = PresetIdentity.online()?.filter {
+                CGDisplayIsActive($0) > 0 && isPhysicalOutput($0) == true
+            } ?? []
+            if !hardware.isEmpty { return hardware.contains(main) ? main : hardware.first }
+            guard waitForWake else { return nil }
             usleep(200_000)
         } while now() < end
         return nil

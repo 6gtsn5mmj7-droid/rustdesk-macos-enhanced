@@ -413,6 +413,7 @@ pub fn core_main() -> Option<CoreMainAction> {
             }
             #[cfg(target_os = "macos")]
             {
+                crate::platform::macos::better_display::start_with_service();
                 let handler = std::thread::spawn(move || crate::start_server(true, false));
                 crate::tray::start_tray();
                 // prevent server exit when encountering errors from tray

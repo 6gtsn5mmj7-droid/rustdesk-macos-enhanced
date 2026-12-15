@@ -13,6 +13,7 @@ import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/page_body.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
+import 'package:flutter_hbb/desktop/widgets/mac_display_agent.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/mobile/widgets/dialog.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -416,6 +417,8 @@ class _GeneralState extends State<_General> {
       controller: scrollController,
       children: [
         if (!isWeb) service(),
+        if (!isWeb && isMacOS && !bind.isOutgoingOnly() && !bind.isDisableSettings())
+          _Card(title: '显示助手', children: const [MacDisplayAgentSettings()]),
         theme(),
         _Card(title: 'Language', children: [language()]),
         if (!isWeb) hwcodec(),
@@ -2621,7 +2624,7 @@ class _AboutState extends State<_About> {
     return futureBuilder(future: () async {
       final license = await bind.mainGetLicense();
       final baseVersion = await bind.mainGetVersion();
-      final version = isMacOS ? '$baseVersion Enhanced.11' : baseVersion;
+      final version = isMacOS ? '$baseVersion Enhanced.12' : baseVersion;
       final buildDate = await bind.mainGetBuildDate();
       final fingerprint = await bind.mainGetFingerprint();
       final myId = await bind.mainGetMyId();

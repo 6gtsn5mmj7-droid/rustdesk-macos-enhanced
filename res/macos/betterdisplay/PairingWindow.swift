@@ -17,9 +17,7 @@ struct RecentController: Codable {
 }
 
 private enum Column: String, CaseIterable {
-    case name = "主控名称", controller = "RustDesk ID", virtual = "专用虚拟屏", physical = "首选物理屏"
-    case autoSwitch = "兼容客户端"
-    var isScreen: Bool { self == .virtual || self == .physical }
+    case name = "主控名称", controller = "RustDesk ID", virtual = "预设虚拟屏", autoSwitch = "自动切屏"
 }
 
 // Standard cell-based table editing normally takes a second click on the selected row.
@@ -44,27 +42,30 @@ private final class ProfileTable: NSTableView {
 }
 
 final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTableViewDataSource, NSSearchFieldDelegate {
-    private let virtual: [DisplayChoice]
-    private let physical: [DisplayChoice]
+    private var virtual: [DisplayChoice]
     private var profiles: [ControllerProfile]
     private var filteredRows: [ControllerProfile] = []
     private let table = ProfileTable()
     private let search = NSSearchField()
     private let removeButton = NSButton()
+    private let reloadButton = NSButton()
+    private let empty = NSTextField(labelWithString: "")
     private let status = NSTextField(wrappingLabelWithString: "")
-    private static let dynamicHint = "动态屏无需配对。首选物理屏仅用于选屏，断屏开关适用于全部物理屏。"
+    private static let autoHint = "勾选“自动切屏”后，选择“遵循被控端设置”的主控和兼容客户端会自动使用预设屏。"
+    private var inventoryHint = ""
 
-    init(virtual: [DisplayChoice]?, physical: [DisplayChoice]?) throws {
+    init(virtual: [DisplayChoice]? = nil) throws {
         self.virtual = virtual ?? []
-        self.physical = physical ?? []
-        let settings = try Settings.forEditing() ?? Settings()
+        let settings = try Settings.load() ?? Settings()
         profiles = settings.profiles + settings.drafts
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 810, height: 355),
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 780, height: 345),
                    styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        title = "配对与显示器设置"
+        title = "预设虚拟屏配对"
         isReleasedWhenClosed = false
-        contentMinSize = NSSize(width: 620, height: 255)
+        contentMinSize = NSSize(width: 640, height: 260)
         delegate = self
+        let hint = NSTextField(labelWithString: "为主控指定 BetterDisplay 预设虚拟屏。使用动态屏或物理屏无需配对。")
+        hint.textColor = .secondaryLabelColor
 
         let recentButton = NSPopUpButton(frame: .zero, pullsDown: true)
         recentButton.addItem(withTitle: "添加最近…")
@@ -75,7 +76,7 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         NotificationCenter.default.addObserver(self, selector: #selector(prepareRecentMenu(_:)),
                                                name: NSPopUpButton.willPopUpNotification, object: recentButton)
 
-        search.placeholderString = "搜索名称、ID 或显示器"
+        search.placeholderString = "搜索名称、ID 或预设屏"
         search.setAccessibilityLabel("搜索主控")
         search.delegate = self
         search.sendsSearchStringImmediately = true
@@ -84,31 +85,39 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         removeButton.bezelStyle = .rounded
         removeButton.target = self
         removeButton.action = #selector(removeRow)
-        let toolbar = NSStackView(views: [search, NSView(), recentButton, add, removeButton])
-        search.widthAnchor.constraint(equalToConstant: 230).isActive = true
+        reloadButton.bezelStyle = .rounded
+        reloadButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "刷新预设屏")
+        reloadButton.setAccessibilityLabel("刷新预设屏")
+        reloadButton.toolTip = "重新读取 BetterDisplay 的预设虚拟屏和已保存的配对"
+        reloadButton.target = self
+        reloadButton.action = #selector(reloadDisplays)
+        let toolbar = NSStackView(views: [search, NSView(), reloadButton, recentButton, add, removeButton])
+        search.widthAnchor.constraint(equalToConstant: 220).isActive = true
 
         table.usesAlternatingRowBackgroundColors = true
         table.allowsColumnReordering = false
-        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        table.rowHeight = 27
-        table.setAccessibilityLabel("主控显示设置")
+        table.columnAutoresizingStyle = .sequentialColumnAutoresizingStyle
+        table.rowHeight = 30
+        table.setAccessibilityLabel("预设虚拟屏配对")
         for kind in Column.allCases {
             let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(kind.rawValue))
             col.title = kind.rawValue
-            col.minWidth = 105
-            col.width = kind.isScreen ? 205 : 165
+            col.minWidth = kind == .virtual ? 205 : 135
+            col.width = kind == .virtual ? 285 : 170
             col.isEditable = true
-            if kind.isScreen {
+            if kind == .virtual {
                 let cell = NSPopUpButtonCell(textCell: "", pullsDown: false)
                 cell.controlSize = .small
                 col.dataCell = cell
             } else if kind == .autoSwitch {
-                let cell = NSButtonCell(textCell: "自动切屏")
+                let cell = NSButtonCell(textCell: "启用")
                 cell.setButtonType(.switch)
                 cell.controlSize = .small
                 col.dataCell = cell
-                col.headerToolTip = "为无法请求显示联动的客户端启用。该主控登录可控桌面时自动使用配对虚拟屏。"
-                col.width = 105
+                col.headerToolTip = Self.autoHint
+                col.minWidth = 88
+                col.width = 98
+                col.maxWidth = 130
             } else {
                 let cell = NSTextFieldCell(textCell: "")
                 cell.font = .systemFont(ofSize: NSFont.systemFontSize)
@@ -126,16 +135,21 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = true
         scroll.documentView = table
-        status.textColor = .secondaryLabelColor
-        status.stringValue = Self.dynamicHint
-        let stack = NSStackView(views: [toolbar, scroll, status])
+        empty.textColor = .secondaryLabelColor
+        empty.translatesAutoresizingMaskIntoConstraints = false
+        status.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        let stack = NSStackView(views: [hint, toolbar, scroll, status])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
         let root = NSView()
         root.addSubview(stack)
+        root.addSubview(empty)
         stack.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
+            empty.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            empty.centerYAnchor.constraint(equalTo: scroll.centerYAnchor, constant: 10),
+            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 90),
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
             stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
@@ -144,17 +158,54 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         contentView = root
         initialFirstResponder = search
         refresh()
+        showStatus()
         center()
+        if virtual == nil { reloadDisplays() }
     }
 
-    private func screens(_ kind: Column) -> [DisplayChoice] { kind == .virtual ? virtual : physical }
+    @objc private func reloadDisplays() {
+        guard reloadButton.isEnabled, makeFirstResponder(nil) else { return }
+        reloadButton.isEnabled = false
+        inventoryHint = "正在读取 BetterDisplay 预设屏…"
+        showStatus()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let choices = try? DisplayChoice.list()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.reloadButton.isEnabled = true
+                self.virtual = choices ?? []
+                if choices == nil {
+                    self.inventoryHint = "未能读取预设屏。请确认 BetterDisplay 已运行并允许命令行控制，然后点刷新。"
+                } else if self.virtual.isEmpty {
+                    self.inventoryHint = "请在 BetterDisplay 中创建虚拟屏，然后点刷新。"
+                } else { self.inventoryHint = "" }
+                // Do not end or replace an in-progress text edit when the CLI returns.
+                if self.table.editedRow < 0 {
+                    do {
+                        let settings = try Settings.load() ?? Settings()
+                        self.profiles = settings.profiles + settings.drafts
+                        self.refresh()
+                    } catch { self.showStatus("无法读取配对设置。原文件已保留。", error: true); return }
+                } else {
+                    self.table.reloadData(forRowIndexes: IndexSet(integersIn: 0..<self.filteredRows.count),
+                                          columnIndexes: IndexSet(integer: 2))
+                }
+                self.showStatus()
+            }
+        }
+    }
 
-    private func choices(_ profile: ControllerProfile, _ kind: Column) -> [DisplayChoice] {
-        let tag = kind == .virtual ? profile.virtualTag : profile.physicalTag
-        var values = [DisplayChoice(tag: 0, name: kind == .physical ? "自动" : "请选择")] + screens(kind)
-        if kind == .virtual { values.append(DisplayChoice(tag: -1, name: "仅动态建屏")) }
+    private func showStatus(_ message: String? = nil, error: Bool = false) {
+        status.textColor = error ? .systemRed : .secondaryLabelColor
+        status.stringValue = message ?? (!inventoryHint.isEmpty ? inventoryHint : "更改会自动保存。" + Self.autoHint)
+    }
+
+    private func choices(_ profile: ControllerProfile) -> [DisplayChoice] {
+        let tag = profile.virtualTag
+        let prompt = profile.unconfirmedDraft ? "请确认原预设（#\(tag)）" : "请选择预设屏"
+        var values = [DisplayChoice(tag: 0, name: prompt)] + virtual
         if tag != 0 && !values.contains(where: { $0.tag == tag }) {
-            values.append(DisplayChoice(tag: tag, name: "当前不可用"))
+            values.append(DisplayChoice(tag: tag, name: reloadButton.isEnabled ? "当前不可用" : "正在读取"))
         }
         return values
     }
@@ -164,11 +215,10 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         case .name: return row.name
         case .controller: return row.controller
         case .autoSwitch: return row.autoSwitch == true ? "自动切屏" : ""
-        case .virtual, .physical:
-            let tag = kind == .virtual ? row.virtualTag : row.physicalTag
-            if kind == .virtual && row.dynamicOnly == true { return "仅动态建屏" }
-            guard tag != 0 else { return kind == .physical ? "自动" : "请选择" }
-            return "\(screens(kind).first { $0.tag == tag }?.name ?? "当前不可用")（#\(tag)）"
+        case .virtual:
+            let tag = row.virtualTag
+            guard tag != 0 else { return "请选择预设屏" }
+            return "\(virtual.first { $0.tag == tag }?.name ?? "当前不可用")（#\(tag)）"
         }
     }
 
@@ -186,6 +236,8 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
             }
         }
         table.reloadData()
+        empty.isHidden = !filteredRows.isEmpty
+        empty.stringValue = profiles.isEmpty ? "还没有配对。点“添加最近…”或“添加”来选择主控。" : "没有匹配的配对"
         if let index = filteredRows.firstIndex(where: { $0.controller == selectedID }) {
             table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
             if id != nil { table.scrollRowToVisible(index) }
@@ -250,14 +302,19 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
     private func change(_ old: ControllerProfile?, to new: ControllerProfile?) {
         var selection = old?.controller
         do {
+            if let new, old?.controller != new.controller, !new.controller.isEmpty,
+               !ControllerProfile.validID(new.controller) {
+                throw DisplayError("请输入 1 至 64 位数字的 RustDesk ID。")
+            }
             try Settings.update { previous in
                 var settings = previous ?? Settings()
                 if let old {
-                    let group = old.complete ? \Settings.profiles : \Settings.drafts
+                    let saved = settings.profiles.contains(old)
+                    let group = saved ? \Settings.profiles : \Settings.drafts
                     guard let i = settings[keyPath: group].firstIndex(of: old) else {
                         throw DisplayError("这条设置已在其他位置修改，请在最新记录上重试。")
                     }
-                    if let new, new.complete == old.complete {
+                    if let new, new.complete == saved {
                         settings[keyPath: group][i] = new
                         return settings
                     }
@@ -269,16 +326,14 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
                 return settings
             }
             selection = new?.controller
-            status.textColor = .secondaryLabelColor
-            status.stringValue = new?.complete == false ? "已保存，可继续填写 ID 或选择显示器。" : Self.dynamicHint
+            showStatus(new?.complete == false ? "草稿已保存。填写 RustDesk ID 并选择预设屏后生效。" : nil)
         } catch {
-            status.textColor = .systemRed
-            status.stringValue = String(describing: error)
+            showStatus(error is DisplayError ? String(describing: error) : "保存失败，请检查设置文件和访问权限。", error: true)
         }
         do {
-            let settings = try Settings.forEditing() ?? Settings()
+            let settings = try Settings.load() ?? Settings()
             profiles = settings.profiles + settings.drafts
-        } catch { status.textColor = .systemRed; status.stringValue = String(describing: error) }
+        } catch { showStatus("无法读取配对设置。原文件已保留。", error: true) }
         refresh(select: selection)
     }
 
@@ -288,8 +343,7 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         if profiles.contains(where: { $0.controller == id }) { refresh(select: id) }
         else {
             let row = ControllerProfile(controller: id, name: name, virtualTag: virtual.count == 1 ? virtual[0].tag : 0,
-                                        physicalTag: physical.count == 1 ? physical[0].tag : 0,
-                                        automaticPhysical: physical.count == 1 ? nil : true)
+                                        automaticPhysical: true)
             change(nil, to: row)
         }
     }
@@ -305,8 +359,16 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         }
     }
     @objc private func removeRow() {
-        _ = makeFirstResponder(table)
-        if let selected { change(selected, to: nil) }
+        guard makeFirstResponder(table), let selected else { return }
+        if selected.controller.isEmpty && selected.name.isEmpty { change(selected, to: nil); return }
+        let alert = NSAlert()
+        alert.messageText = "移除“\(selected.name.isEmpty ? selected.controller : selected.name)”的配对？"
+        alert.informativeText = "只移除此主控的配对记录。BetterDisplay 中的虚拟屏和当前连接会保留。"
+        alert.addButton(withTitle: "移除").hasDestructiveAction = true
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: self) { [weak self] result in
+            if result == .alertFirstButtonReturn { self?.change(selected, to: nil) }
+        }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { filteredRows.count }
@@ -326,10 +388,15 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
 
     func tableView(_ tableView: NSTableView, dataCellFor tableColumn: NSTableColumn?, row: Int) -> NSCell? {
         guard let col = tableColumn, let kind = Column(rawValue: col.identifier.rawValue),
-              kind.isScreen, filteredRows.indices.contains(row) else { return tableColumn?.dataCell as? NSCell }
+              filteredRows.indices.contains(row) else { return tableColumn?.dataCell as? NSCell }
+        if kind == .autoSwitch, let cell = col.dataCell as? NSButtonCell {
+            cell.isEnabled = filteredRows[row].virtualTag > 0
+            return cell
+        }
+        guard kind == .virtual else { return col.dataCell as? NSCell }
         let cell = col.dataCell as! NSPopUpButtonCell
         cell.removeAllItems()
-        for choice in choices(filteredRows[row], kind) {
+        for choice in choices(filteredRows[row]) {
             cell.addItem(withTitle: choice.tag <= 0 ? choice.name : "\(choice.name)（#\(choice.tag)）")
         }
         return cell
@@ -339,10 +406,9 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         guard filteredRows.indices.contains(row), let col = tableColumn, let kind = Column(rawValue: col.identifier.rawValue) else { return nil }
         let profile = filteredRows[row]
         if kind == .autoSwitch { return NSNumber(value: profile.autoSwitch == true) }
-        if kind.isScreen {
-            let tag = kind == .virtual ? profile.virtualTag : profile.physicalTag
-            let selection = kind == .virtual && profile.dynamicOnly == true ? -1 : tag
-            return choices(profile, kind).firstIndex { $0.tag == selection } ?? 0
+        if kind == .virtual {
+            if profile.unconfirmedDraft { return 0 }
+            return choices(profile).firstIndex { $0.tag == profile.virtualTag } ?? 0
         }
         return text(profile, kind)
     }
@@ -355,25 +421,15 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         case .name: new.name = (value as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         case .controller: new.controller = (value as? String ?? "").replacingOccurrences(of: " ", with: "")
         case .autoSwitch:
-            guard let state = value as? NSNumber else { return }
-            if old.dynamicOnly == true {
-                status.stringValue = "仅动态建屏的主控需要从增强版请求，无需自动切屏。"
-                table.reloadData()
-                return
-            }
+            guard let state = value as? NSNumber, old.virtualTag > 0 else { return }
             new.autoSwitch = state.boolValue ? true : nil
-        case .virtual, .physical:
-            let options = choices(old, kind)
+        case .virtual:
+            let options = choices(old)
             guard let i = value as? Int, options.indices.contains(i) else { return }
-            if kind == .virtual {
-                new.dynamicOnly = options[i].tag == -1 ? true : nil
-                new.virtualTag = max(0, options[i].tag)
-                if new.dynamicOnly == true { new.autoSwitch = nil }
-                if new.physicalTag == 0 { new.automaticPhysical = true }
-            } else {
-                new.physicalTag = options[i].tag
-                new.automaticPhysical = new.physicalTag == 0 ? true : nil
-            }
+            new.dynamicOnly = nil
+            new.virtualTag = options[i].tag
+            if new.virtualTag == 0 { new.autoSwitch = nil }
+            new.preserveLegacyFormat()
         }
         if old != new { change(old, to: new) }
     }

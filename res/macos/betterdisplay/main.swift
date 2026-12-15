@@ -4,7 +4,6 @@ import Darwin
 
 let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".rustdesk-betterdisplay")
 let settingsFile = directory.appendingPathComponent("settings.json")
-let socketFile = directory.appendingPathComponent("control.sock")
 private var stopping: sig_atomic_t = 0
 
 func logFailure(_ error: Error) {
@@ -17,14 +16,8 @@ func inConsoleSession() -> Bool {
 }
 
 func listener() throws -> Int32 {
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    let path = socketFile.path.utf8CString
-    let capacity = MemoryLayout.size(ofValue: addr.sun_path)
-    guard path.count <= capacity else { throw DisplayError("Control socket path is too long") }
-    withUnsafeMutableBytes(of: &addr.sun_path) { dest in dest.copyBytes(from: path.map { UInt8(bitPattern: $0) }) }
+    var addr = try controlAddress()
     let size = socklen_t(MemoryLayout<sockaddr_un>.size)
-    addr.sun_len = UInt8(size)
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { throw DisplayError("Cannot create control socket") }
     unlink(socketFile.path)
@@ -63,10 +56,40 @@ final class Agent {
     var clients = [Int32: Client]()
     var retryAt = 0.0
     var lastError = ""
+    private let managed: Bool
+    private var receiver: pid_t?
+    private var quitting = false
 
-    init(_ displays: Displays) { self.displays = displays }
+    init(_ displays: Displays, managed: Bool = false, receiver: pid_t? = nil) {
+        self.displays = displays
+        self.managed = managed
+        self.receiver = receiver
+    }
 
     var hasLease: Bool { clients.values.contains { $0.active } }
+
+    private func control(_ client: Client) {
+        guard client.initial.count >= 2 else { return }
+        defer { remove(client) }
+        guard client.initial.count == 2, client.awaitingReply, inConsoleSession(),
+              let command = AgentControl.Command(rawValue: client.initial[1]) else { return }
+        let busy = hasLease || displays.pending || dynamic.pending
+        let status: String
+        if command == .quit && !busy {
+            quitting = true
+            status = "stopped"
+        } else if busy {
+            status = hasLease ? "active" : "recovering"
+        } else {
+            do { status = try Settings.load()?.enabled == false ? "disabled" : "running" }
+            catch { status = "invalid" }
+        }
+        if command == .settings {
+            DispatchQueue.main.async { (NSApp.delegate as? AgentMenu)?.editSettings() }
+        }
+        let reply = Array(status.utf8)
+        _ = write(client.fd, reply, reply.count)
+    }
 
     func recover() {
         guard !hasLease, displays.pending || dynamic.pending, inConsoleSession(), now() >= retryAt else { return }
@@ -106,6 +129,8 @@ final class Agent {
         let bytes = data.prefix(count)
         if !client.active {
             client.initial.append(contentsOf: bytes)
+            if client.initial.first == AgentControl.prefix { control(client); return }
+            guard !managed || receiver != nil else { remove(client); return }
             if client.initial.first == 0 {
                 guard client.initial.count >= 2 else { return }
                 let length = Int(client.initial[1])
@@ -129,13 +154,14 @@ final class Agent {
             guard client.initial.count == Int(length) + prefix else { return }
             do {
                 let controller = String(decoding: client.initial.dropFirst(prefix), as: UTF8.self)
-                guard inConsoleSession(), let settings = try Settings.load(), settings.enabled,
+                guard inConsoleSession(), ControllerProfile.validID(controller),
+                      let settings = try Settings.load(), settings.enabled,
                       let profile = settings.profiles.first(where: { $0.controller == controller }),
                       !dynamic.pending, profile.dynamicOnly != true,
                       !checkAutoSwitch || profile.autoSwitch == true
                 else { remove(client); return }
                 guard client.awaitingReply else { remove(client); return }
-                let layout = DisplayLayout(virtualTag: profile.virtualTag, physicalTag: profile.physicalTag,
+                let layout = DisplayLayout(virtualTag: profile.virtualTag,
                                            disconnectPhysical: settings.disconnectPhysical,
                                            resolution: header & 0x80 == 0 ? "1728x1080" : nil)
                 let id = try displays.acquire(layout) { inConsoleSession() && client.awaitingReply }
@@ -183,11 +209,9 @@ final class Agent {
         do {
             let settings = try Settings.load() ?? Settings()
             guard inConsoleSession(), settings.enabled, client.awaitingReply else { decline(1); return }
-            let paired = settings.profiles.first(where: { $0.controller == id })
             let payload = Data(bytes[start...])
             if payload == Data("physical".utf8) {
-                guard let profile = paired else { decline(1); return }
-                guard let target = DynamicDisplays.physicalTarget(profile.physicalTag)
+                guard let target = DynamicDisplays.physicalTarget(waitForWake: !hasLease && !displays.pending && !dynamic.pending)
                 else { decline(2); return }
                 var value = target.bigEndian
                 _ = write(client.fd, &value, 4)
@@ -265,8 +289,13 @@ final class Agent {
         let server = try listener()
         signal(SIGPIPE, SIG_IGN)
         signal(SIGTERM) { _ in stopping = 1 }
-        while stopping == 0 {
+        while stopping == 0 && !quitting {
             autoreleasepool {
+                if let pid = receiver, kill(pid, 0) != 0 {
+                    receiver = nil
+                    clients.removeAll()
+                    retryAt = 0
+                }
                 if hasLease && (displays.lostVirtualDisplay || dynamic.lost) {
                     // A manual virtual disconnect must also give the local user their monitor back.
                     clients = clients.filter { !$0.value.active }
@@ -276,6 +305,12 @@ final class Agent {
                     remove(client, goodbye: client.dynamic)
                 }
                 recover()
+                if managed && receiver == nil && !displays.pending && !dynamic.pending {
+                    // A replacement server may have started while restoring.
+                    // Its kickstart won't relaunch an already running job.
+                    receiver = AgentControl.receiverPID()
+                    if receiver == nil { quitting = true; return }
+                }
                 var fds = [pollfd(fd: server, events: Int16(POLLIN), revents: 0)] +
                     clients.keys.map { pollfd(fd: $0, events: Int16(POLLIN), revents: 0) }
                 let count = poll(&fds, nfds_t(fds.count), 250)
@@ -292,6 +327,7 @@ final class Agent {
                         }
                     }
                     for item in fds.dropFirst() where item.revents != 0 {
+                        if quitting || stopping != 0 { break }
                         if let client = clients[item.fd] { receive(client) }
                     }
                 }
@@ -304,7 +340,8 @@ final class Agent {
             do { try displays.restore() } catch { logFailure(error) }
         }
         unlink(socketFile.path)
-        exit(0)
+        // launchd retries abnormal termination or incomplete recovery only.
+        exit(displays.pending || dynamic.pending ? 1 : 0)
     }
 }
 
@@ -312,25 +349,32 @@ do {
     umask(0o077)
     guard getuid() != 0 else { throw DisplayError("Run in the logged-in user's account") }
     let args = Array(CommandLine.arguments.dropFirst())
+    if args.count == 1, ["--status", "--start", "--settings", "--quit"].contains(args[0]) {
+        print(try AgentControl.manage(args[0]))
+        exit(0)
+    }
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                            attributes: [.posixPermissions: 0o700])
     if args.first == "--configure" {
         guard (3...5).contains(args.count), let v = Int(args[2]), v > 0,
               let p = Int(args.count >= 4 ? args[3] : "0"), p >= 0
-        else { throw DisplayError("Expected --configure CONTROLLER_ID VIRTUAL_TAG [PREFERRED_PHYSICAL_TAG_OR_0 [NAME]]") }
+        else { throw DisplayError("Expected --configure CONTROLLER_ID VIRTUAL_TAG [0 [NAME]]") }
         guard try bd(["get", "-type=VirtualScreen"] + select(v, definition: true) + ["-identifier=tagID"], until: now()+2) == String(v)
         else { throw DisplayError("Check the virtual definition tag ID") }
-        if p > 0, try !physicalDisplays(until: now()+2).contains(where: { $0.tag == p }) {
-            throw DisplayError("Check the preferred physical display tag ID or use 0 for automatic selection")
+        if p > 0 {
+            FileHandle.standardError.write(Data("Legacy physical tag retained only for older helpers.\n".utf8))
         }
         try Settings.savePairing(controller: args[1], virtualTag: v, physicalTag: p, name: args.count == 5 ? args[4] : nil)
-    } else if args.isEmpty {
+    } else if args.isEmpty || args == ["--managed"] {
+        let managed = !args.isEmpty
+        let receiver = managed ? AgentControl.receiverPID() : nil
+        if managed && receiver == nil && !AgentControl.hasJournal { exit(0) }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let menu = AgentMenu()
         app.delegate = menu
         DispatchQueue.global(qos: .userInitiated).async {
-            do { try Agent(Displays(directory: directory)).run() }
+            do { try Agent(Displays(directory: directory), managed: managed, receiver: receiver).run() }
             catch { logFailure(error); exit(1) }
         }
         withExtendedLifetime(menu) { app.run() }

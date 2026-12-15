@@ -357,12 +357,12 @@ String? macDisplayNotice(String status) {
     case 'busy':
       return '目标屏幕暂不可用或其他布局正在使用，已保留当前桌面。';
     case 'denied':
-      return '请检查远端联动开关、控制权限及所选模式的配对设置。';
+      return '请检查远端显示联动开关和控制权限。使用预设屏时还需配对。';
     case 'timeout':
     case 'failed':
       return '远端无法确认显示布局，请检查显示助手。';
     case 'unavailable':
-      return '显示助手不可用或未配对，已保留当前桌面。';
+      return '已保留当前桌面。请确认远端显示助手已启动。使用预设屏时还需配对。';
     default:
       return null;
   }

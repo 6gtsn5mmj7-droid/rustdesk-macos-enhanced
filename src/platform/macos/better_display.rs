@@ -8,6 +8,40 @@ use hbb_common::tokio::{
     time::{timeout, Duration},
 };
 
+// Once per --server process, never on GUI open, login or a network retry.
+// Only the user's installer may register this job. Do not install or restart
+// a running helper (which may already be restoring the previous desktop).
+pub(crate) fn start_with_service() {
+    use std::{env, path::PathBuf, process::Command, thread};
+
+    const JOB: &str = "org.rustdesk.enhanced.betterdisplay";
+    let uid = unsafe { hbb_common::libc::geteuid() };
+    if uid == 0
+        || !env::var_os("HOME").is_some_and(|home| {
+            PathBuf::from(home)
+                .join(format!("Library/LaunchAgents/{JOB}.plist"))
+                .is_file()
+        })
+    {
+        return;
+    }
+    if let Err(err) = thread::Builder::new()
+        .name("display-agent".into())
+        .spawn(move || {
+            match Command::new("/bin/launchctl")
+                .args(["kickstart", &format!("gui/{uid}/{JOB}")])
+                .output()
+            {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => hbb_common::log::warn!("Display agent start: {}", output.status),
+                Err(e) => hbb_common::log::warn!("Could not start display agent: {e}"),
+            }
+        })
+    {
+        hbb_common::log::warn!("Could not schedule display agent startup: {err}");
+    }
+}
+
 // A zero prefix reports an authorized desktop login without requesting a display lease.
 // Older agents reject the prefix. Losing the optional notification cannot block a login.
 pub(crate) async fn report_controller(id: &str) {

@@ -8,5 +8,5 @@ trap 'rm -rf "$tmp"' EXIT
 xcrun clang -fobjc-arc -Wall -Werror -O2 -target "$target" -c "$src/NativeDisplay.m" -o "$tmp/native.o"
 xcrun swiftc -warnings-as-errors -O -target "$target" -import-objc-header "$src/NativeDisplay.h" "$tmp/native.o" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$src/Info.plist" \
-    "$src/PairingWindow.swift" "$src/AgentMenu.swift" "$src/Displays.swift" "$src/DynamicDisplays.swift" "$src/main.swift" -o "$1"
+    "$src/AgentControl.swift" "$src/PairingWindow.swift" "$src/AgentMenu.swift" "$src/Displays.swift" "$src/DynamicDisplays.swift" "$src/main.swift" -o "$1"
 codesign --force --sign - "$1"

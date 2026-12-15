@@ -125,8 +125,8 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
 
   static const modes = {
     MacScreenMode.follow: ['遵循被控端设置', '由远端显示助手按这台主控的自动切屏设置决定。'],
-    MacScreenMode.physical: ['物理显示器', '跳过自动切屏，优先选择已连接的首选物理屏。'],
-    MacScreenMode.preset: ['预设虚拟显示器', '请求使用已配对的 BetterDisplay 专用屏，保留它当前的分辨率。'],
+    MacScreenMode.physical: ['物理显示器', '优先使用在线的物理主屏，不改变屏幕连接。显示助手 15 起无需配对。'],
+    MacScreenMode.preset: ['预设虚拟显示器', '使用远端为此主控配对的 BetterDisplay 虚拟屏，保留当前分辨率。'],
     MacScreenMode.dynamic: ['动态虚拟显示器', '按下面的设置创建临时桌面。Agent.14 起无需预先配对。'],
   };
 

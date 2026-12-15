@@ -12,31 +12,59 @@ struct ControllerProfile: Codable, Equatable {
     var controller = ""
     var name = ""
     var virtualTag = 0
+    // Kept for downgrades. A preset never chooses which hardware to use or restore.
     var physicalTag = 0
     var autoSwitch: Bool?
     var dynamicOnly: Bool?
     var automaticPhysical: Bool?
 
     static func validID(_ value: String) -> Bool {
-        !value.isEmpty && value.utf8.count <= 128 &&
-            value.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.union(.controlCharacters)) == nil
+        (1...64).contains(value.utf8.count) && value.utf8.allSatisfy { (48...57).contains($0) }
     }
 
     var complete: Bool {
-        !controller.isEmpty && (dynamicOnly == true || (virtualTag > 0 && (physicalTag > 0 || automaticPhysical == true)))
+        !controller.isEmpty && (dynamicOnly == true || virtualTag > 0)
+    }
+
+    // In older releases a draft with both visible fields might still await a
+    // physical tag. Never activate one on load or a global settings change.
+    var unconfirmedDraft: Bool {
+        virtualTag > 0 && physicalTag == 0 && automaticPhysical != true
+    }
+
+    mutating func preserveLegacyFormat() {
+        if virtualTag == physicalTag { physicalTag = 0 }
+        if physicalTag == 0 && dynamicOnly != true { automaticPhysical = true }
     }
 
     func validate(draft: Bool) throws {
-        guard (controller.isEmpty && draft) || Self.validID(controller) else {
+        // Older versions accepted non-numeric IDs. Preserve them for editing,
+        // but never use them to authorize switching on the receiver.
+        guard (controller.isEmpty && draft) || (!controller.isEmpty && controller.utf8.count <= 128 &&
+                controller.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.union(.controlCharacters)) == nil) else {
             throw DisplayError("RustDesk ID 不能包含空白或控制字符，最长为 128 字节。")
         }
         guard dynamicOnly != true || (virtualTag == 0 && autoSwitch != true) else {
             throw DisplayError("仅动态建屏的主控不能自动切换到预设屏。")
         }
-        guard virtualTag >= 0, physicalTag >= 0, virtualTag == 0 || virtualTag != physicalTag,
-              draft != complete else { throw DisplayError("请选择不同的虚拟屏和物理屏。") }
+        guard virtualTag >= 0, physicalTag >= 0, draft != complete || (draft && unconfirmedDraft) else {
+            throw DisplayError("预设屏配对记录不完整，请检查设置文件。")
+        }
     }
 
+}
+
+extension ControllerProfile {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        controller = try values.decode(String.self, forKey: .controller)
+        name = try values.decodeIfPresent(String.self, forKey: .name) ?? ""
+        virtualTag = try values.decode(Int.self, forKey: .virtualTag)
+        physicalTag = try values.decodeIfPresent(Int.self, forKey: .physicalTag) ?? 0
+        autoSwitch = try values.decodeIfPresent(Bool.self, forKey: .autoSwitch)
+        dynamicOnly = try values.decodeIfPresent(Bool.self, forKey: .dynamicOnly)
+        automaticPhysical = try values.decodeIfPresent(Bool.self, forKey: .automaticPhysical)
+    }
 }
 
 struct Settings: Codable {
@@ -62,8 +90,9 @@ struct Settings: Codable {
         } else {
             profiles = [try ControllerProfile(controller: legacy.decode(String.self, forKey: .controller),
                                               virtualTag: legacy.decode(Int.self, forKey: .virtualTag),
-                                              physicalTag: legacy.decode(Int.self, forKey: .physicalTag))]
+                                              physicalTag: legacy.decodeIfPresent(Int.self, forKey: .physicalTag) ?? 0)]
         }
+        for index in profiles.indices { profiles[index].preserveLegacyFormat() }
         drafts = try values.decodeIfPresent([ControllerProfile].self, forKey: .drafts) ?? []
         try validate()
     }
@@ -100,14 +129,10 @@ struct Settings: Codable {
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
     }
 
-    // A deliberate reconfiguration can repair malformed data. Keep filesystem errors visible.
-    static func forEditing() throws -> Settings? {
-        do { return try load() }
-        catch is DecodingError { return nil }
-        catch is DisplayError { return nil }
-    }
-
     static func savePairing(controller: String, virtualTag: Int, physicalTag: Int, name: String?) throws {
+        guard ControllerProfile.validID(controller) else {
+            throw DisplayError("请输入 1 至 64 位数字的 RustDesk ID。")
+        }
         try update { previous in
             var settings = previous ?? Settings()
             let draft = settings.drafts.firstIndex { $0.controller == controller }.map { settings.drafts.remove(at: $0) }
@@ -133,7 +158,8 @@ struct Settings: Codable {
         guard fd >= 0 else { throw DisplayError("无法打开显示助手配置目录。") }
         defer { close(fd) }
         guard flock(fd, LOCK_EX) == 0 else { throw DisplayError("无法锁定显示助手配置。") }
-        let updated = try change(forEditing())
+        var updated = try change(load())
+        for index in updated.profiles.indices { updated.profiles[index].preserveLegacyFormat() }
         try updated.validate()
         try JSONEncoder().encode(updated).write(to: settingsFile, options: .atomic)
     }
@@ -388,12 +414,12 @@ func select(_ tag: Int, definition: Bool = false) -> [String] {
     ["-tagID=\(tag)", definition ? "-objectType=virtualScreen" : "-objectType=display"]
 }
 
-func identifiers(_ args: [String], until end: Double) throws -> [[String: Any]] {
+func identifiers(_ args: [String], until end: Double, allowEmpty: Bool = false) throws -> [[String: Any]] {
     let records = try bd(["get"] + args + ["-identifiers"], until: end)
     // The installed CLI emits comma-separated JSON objects without the containing array.
     let array = records.hasPrefix("[") ? records : "[\(records)]"
     guard let objects = try JSONSerialization.jsonObject(with: Data(array.utf8)) as? [[String: Any]],
-          !objects.isEmpty, objects.allSatisfy({ $0["tagID"] is String && $0["deviceType"] is String })
+          (allowEmpty || !objects.isEmpty), objects.allSatisfy({ $0["tagID"] is String && $0["deviceType"] is String })
     else { throw DisplayError("Cannot read BetterDisplay inventory") }
     return objects
 }
@@ -440,7 +466,6 @@ func movePointerIfNeeded(to id: CGDirectDisplayID, physical: [Physical]) {
 
 struct DisplayLayout: Equatable {
     let virtualTag: Int
-    let physicalTag: Int
     let disconnectPhysical: Bool
     let resolution: String?
 }
@@ -473,10 +498,9 @@ final class Displays {
                 guard try bd(["get", "-type=VirtualScreen"] + virtual + ["-identifier=tagID"], until: end) == String(settings.virtualTag)
                 else { throw DisplayError("Configured virtual screen definition is unavailable") }
                 let screens = try physicalDisplays(until: end)
-                guard let managed = screens.first(where: { $0.tag == settings.physicalTag }) ??
-                        screens.first(where: { $0.activeID == CGMainDisplayID() }) ?? screens.first,
+                guard let managed = screens.first(where: { $0.activeID == CGMainDisplayID() }) ?? screens.first,
                       try bd(["get"] + managed.selector + ["-connected"], until: end) == "on"
-                else { throw DisplayError("Configured physical display is already offline or unavailable") }
+                else { throw DisplayError("No online physical display available for recovery") }
                 return (screens, managed)
             } catch {
                 guard now() + 0.25 < end else { throw error }
@@ -491,7 +515,7 @@ final class Displays {
 
     // Enhanced.8 allows 9 seconds including all CLI work. During a monitor
     // rescan BetterDisplay may not answer a second query for several seconds.
-    // Only use this path for exactly one existing, paired physical screen.
+    // Only use this path for exactly one existing physical screen.
     private func presetIdentity(_ settings: DisplayLayout, managed: Physical, until end: Double) -> PresetIdentity? {
         guard settings.disconnectPhysical,
               let original = managed.activeID, CGMainDisplayID() == original,
@@ -613,29 +637,31 @@ final class Displays {
         let (screens, managed) = try readyDisplays(settings, until: start + checkBudget)
         let end = start + 8.5
         let virtual = select(settings.virtualTag, definition: true)
-        let original = screens.first(where: { $0.activeID == CGMainDisplayID() }) ?? managed
+        let original = managed
         pointerRestoredTo = nil
         var recovery = Recovery(virtualTag: settings.virtualTag,
                                 physical: [original] + screens.filter { $0.tag != original.tag })
         recovery.onlyPhysicalDevice = (try? bd(["get", "-type=Display", "-objectType=display", "-identifier=tagID"],
                                                until: end)) == String(managed.tag)
         let preset = presetIdentity(settings, managed: managed, until: end)
+        // Only retire a preset that we connected. A failed read must never put
+        // a desktop already in use by the local user into our recovery journal.
+        guard try bd(["get"] + virtual + ["-connected"], until: end) == "off"
+        else { throw DisplayError("Preset already connected or unavailable. Keeping the current desktop.") }
         guard stillRequested() else { throw DisplayError("Display request ended before activation") }
         try save(recovery)
 
-        if try bd(["get"] + virtual + ["-connected"], until: end) != "on" {
-            if let preset {
-                if let id = try activatePreset(preset, managed: managed, resolution: settings.resolution,
-                                               recovery: &recovery, until: end, stillRequested: stillRequested) {
-                    guard preset.isSolePrimary(id), managed.activeID == nil, stillRequested()
-                    else { throw DisplayError("Preset changed before acknowledgment") }
-                    current = (id, settings)
-                    NSLog("BetterDisplay: verified preset primary %u with physical screen offline in %.2fs", id, now() - start)
-                    return id
-                }
-            } else {
-                _ = try bd(["set"] + virtual + ["-connected=on"], until: end)
+        if let preset {
+            if let id = try activatePreset(preset, managed: managed, resolution: settings.resolution,
+                                           recovery: &recovery, until: end, stillRequested: stillRequested) {
+                guard preset.isSolePrimary(id), managed.activeID == nil, stillRequested()
+                else { throw DisplayError("Preset changed before acknowledgment") }
+                current = (id, settings)
+                NSLog("BetterDisplay: verified preset primary %u with physical screen offline in %.2fs", id, now() - start)
+                return id
             }
+        } else {
+            _ = try bd(["set"] + virtual + ["-connected=on"], until: end)
         }
         let display = select(settings.virtualTag)
         var target: UInt32?
