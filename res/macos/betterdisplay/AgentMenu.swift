@@ -107,12 +107,12 @@ final class AgentMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } catch { showError(error) }
     }
 
-    private func showError(_ error: Error, title: String = "无法保存显示助手设置") {
+    private func showError(_ error: Error, title: String = "无法保存显示助手设置", offerFile: Bool = true) {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = error is DisplayError ? String(describing: error) : error.localizedDescription
         alert.addButton(withTitle: "好")
-        if FileManager.default.fileExists(atPath: settingsFile.path) && error is DecodingError {
+        if offerFile && FileManager.default.fileExists(atPath: settingsFile.path) {
             alert.addButton(withTitle: "在访达中显示设置文件")
         }
         NSApp.activate(ignoringOtherApps: true)
@@ -142,7 +142,7 @@ final class AgentMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if try AgentControl.send(.quit) == "stopped" { return }
                 throw DisplayError("请先断开使用虚拟屏的远控连接，等待原屏恢复。")
             } catch {
-                DispatchQueue.main.async { self.showError(error, title: "暂时无法退出显示助手") }
+                DispatchQueue.main.async { self.showError(error, title: "暂时无法退出显示助手", offerFile: false) }
             }
         }
     }

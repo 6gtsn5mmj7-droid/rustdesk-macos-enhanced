@@ -309,12 +309,11 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
             try Settings.update { previous in
                 var settings = previous ?? Settings()
                 if let old {
-                    let saved = settings.profiles.contains(old)
-                    let group = saved ? \Settings.profiles : \Settings.drafts
+                    let group = old.complete ? \Settings.profiles : \Settings.drafts
                     guard let i = settings[keyPath: group].firstIndex(of: old) else {
                         throw DisplayError("这条设置已在其他位置修改，请在最新记录上重试。")
                     }
-                    if let new, new.complete == saved {
+                    if let new, new.complete == old.complete {
                         settings[keyPath: group][i] = new
                         return settings
                     }
@@ -390,7 +389,7 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         guard let col = tableColumn, let kind = Column(rawValue: col.identifier.rawValue),
               filteredRows.indices.contains(row) else { return tableColumn?.dataCell as? NSCell }
         if kind == .autoSwitch, let cell = col.dataCell as? NSButtonCell {
-            cell.isEnabled = filteredRows[row].virtualTag > 0
+            cell.isEnabled = filteredRows[row].virtualTag > 0 && !filteredRows[row].unconfirmedDraft
             return cell
         }
         guard kind == .virtual else { return col.dataCell as? NSCell }
@@ -421,7 +420,7 @@ final class PairingWindow: NSWindow, NSWindowDelegate, NSTableViewDelegate, NSTa
         case .name: new.name = (value as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         case .controller: new.controller = (value as? String ?? "").replacingOccurrences(of: " ", with: "")
         case .autoSwitch:
-            guard let state = value as? NSNumber, old.virtualTag > 0 else { return }
+            guard let state = value as? NSNumber, old.virtualTag > 0, !old.unconfirmedDraft else { return }
             new.autoSwitch = state.boolValue ? true : nil
         case .virtual:
             let options = choices(old)

@@ -25,7 +25,7 @@ cleanup() {
         launchctl bootout "$domain/$label" 2>/dev/null || true
         if [[ -f "$tmp/old-bin" ]]; then mv -f "$tmp/old-bin" "$data_dir/display-agent"; else rm -f "$data_dir/display-agent"; fi
         if [[ -f "$tmp/old-plist" ]]; then mv -f "$tmp/old-plist" "$plist"; else rm -f "$plist"; fi
-        if [[ $was_loaded == 1 ]]; then bootstrap_agent; fi
+        if [[ $was_loaded == 1 && -x "$data_dir/display-agent" && -f "$plist" ]]; then bootstrap_agent; fi
     fi
     if [[ -n "$build_tmp" ]]; then rm -rf "$build_tmp"; fi
     if [[ -n "${tmp:-}" ]]; then rm -rf "$tmp"; fi
@@ -88,13 +88,13 @@ if [[ -e "$data_dir/recovery.json" || -e "$data_dir/dynamic-recovery.json" ]]; t
     echo "Finish active display recovery before reinstalling." >&2
     exit 1
 fi
-if launchctl print "$domain/$label" >/dev/null 2>&1; then
+if registration=$(launchctl print "$domain/$label" 2>/dev/null); then
     was_loaded=1
-    if [[ ! -f "$tmp/old-plist" || ! -x "$tmp/old-bin" ]]; then
-        echo "Cannot back up the existing display agent." >&2; exit 1
+    if [[ "$(sed -n 's/^[[:space:]]*program = //p' <<< "$registration")" != "$data_dir/display-agent" ]]; then
+        echo "The registered display agent uses a different path." >&2; exit 1
     fi
     case "$("$agent_bin" --quit)" in
-        stopped|waiting|upgrade|repair) ;;
+        stopped|waiting|upgrade|repair|missing) ;;
         *) echo "Wait for display recovery and retry." >&2; exit 1 ;;
     esac
     launchctl bootout "$domain/$label"

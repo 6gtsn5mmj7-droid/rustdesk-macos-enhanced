@@ -23,7 +23,7 @@ struct ControllerProfile: Codable, Equatable {
     }
 
     var complete: Bool {
-        !controller.isEmpty && (dynamicOnly == true || virtualTag > 0)
+        !controller.isEmpty && (dynamicOnly == true || (virtualTag > 0 && !unconfirmedDraft))
     }
 
     // In older releases a draft with both visible fields might still await a
@@ -47,7 +47,7 @@ struct ControllerProfile: Codable, Equatable {
         guard dynamicOnly != true || (virtualTag == 0 && autoSwitch != true) else {
             throw DisplayError("仅动态建屏的主控不能自动切换到预设屏。")
         }
-        guard virtualTag >= 0, physicalTag >= 0, draft != complete || (draft && unconfirmedDraft) else {
+        guard virtualTag >= 0, physicalTag >= 0, draft != complete else {
             throw DisplayError("预设屏配对记录不完整，请检查设置文件。")
         }
     }
@@ -517,8 +517,7 @@ final class Displays {
     // rescan BetterDisplay may not answer a second query for several seconds.
     // Only use this path for exactly one existing physical screen.
     private func presetIdentity(_ settings: DisplayLayout, managed: Physical, until end: Double) -> PresetIdentity? {
-        guard settings.disconnectPhysical,
-              let original = managed.activeID, CGMainDisplayID() == original,
+        guard let original = managed.activeID, CGMainDisplayID() == original,
               PresetIdentity.online() == [original],
               let rows = try? identifiers(["-type=VirtualScreen"] + select(settings.virtualTag, definition: true),
                                           until: end),
@@ -527,7 +526,7 @@ final class Displays {
         return preset
     }
 
-    private func activatePreset(_ preset: PresetIdentity, managed: Physical, resolution: String?,
+    private func activatePreset(_ preset: PresetIdentity, managed: Physical, settings: DisplayLayout,
                                 recovery: inout Recovery, until end: Double,
                                 stillRequested: () -> Bool) throws -> CGDirectDisplayID? {
         guard let physical = managed.activeID, stillRequested(), PresetIdentity.online() == [physical]
@@ -553,17 +552,23 @@ final class Displays {
         guard let id = target, now() < end, preset.activeBeside(physical) == id,
               managed.activeID == physical, stillRequested()
         else { throw DisplayError("Cannot confirm paired preset and physical fallback") }
-        if let resolution {
+        if let resolution = settings.resolution {
             // Earlier Mac controllers require a particular logical size.
             // Let the original path select it if the current mode differs.
             guard let mode = CGDisplayCopyDisplayMode(id),
                   "\(mode.width)x\(mode.height)" == resolution else { return nil }
         }
-        recovery.reconnect = managed
+        if settings.disconnectPhysical { recovery.reconnect = managed }
         recovery.preset = preset
         try save(recovery)
         guard stillRequested(), managed.activeID == physical, preset.activeBeside(physical) == id
         else { throw DisplayError("Preset request or topology changed") }
+        if !settings.disconnectPhysical {
+            // Avoid waiting for a second BetterDisplay scan to discover the
+            // display ID. Quartz already matched the exact preset above.
+            guard makePrimary(id) else { throw DisplayError("Cannot promote preset") }
+            return id
+        }
 
         // The CLI can finish after WindowServer. A timeout does not cancel
         // an unplug already in flight. Never repeat it or trust an exit code.
@@ -579,12 +584,14 @@ final class Displays {
         throw DisplayError("Preset did not become the only active desktop")
     }
 
-    private func restorePreset(_ preset: PresetIdentity, physical: Physical, tag: Int) throws {
+    private func restorePreset(_ preset: PresetIdentity, physical: Physical, tag: Int, reconnectPort: Bool = true) throws {
         // Wait for the same physical UUID before touching the temporary desktop.
         // A successful write may complete after its client has timed out.
         let end = now() + 8.5
         let reconnect: DispatchGroup?
-        if physical.activeID != nil {
+        if !reconnectPort {
+            reconnect = nil
+        } else if physical.activeID != nil {
             // An unplug could still be in flight. Do not mistake the old
             // online state for a confirmed reconnect if this write fails.
             _ = try bd(["set"] + physical.selector + ["-connected=on"], until: end, commandLimit: 7)
@@ -652,12 +659,15 @@ final class Displays {
         try save(recovery)
 
         if let preset {
-            if let id = try activatePreset(preset, managed: managed, resolution: settings.resolution,
+            if let id = try activatePreset(preset, managed: managed, settings: settings,
                                            recovery: &recovery, until: end, stillRequested: stillRequested) {
-                guard preset.isSolePrimary(id), managed.activeID == nil, stillRequested()
+                let confirmed = settings.disconnectPhysical
+                    ? preset.isSolePrimary(id) && managed.activeID == nil
+                    : managed.activeID.flatMap(preset.activeBeside) == id && CGMainDisplayID() == id
+                guard confirmed, stillRequested()
                 else { throw DisplayError("Preset changed before acknowledgment") }
                 current = (id, settings)
-                NSLog("BetterDisplay: verified preset primary %u with physical screen offline in %.2fs", id, now() - start)
+                NSLog("BetterDisplay: verified preset primary %u in %.2fs", id, now() - start)
                 return id
             }
         } else {
@@ -710,6 +720,11 @@ final class Displays {
         current = nil
         guard pending else { return }
         let saved = try JSONDecoder().decode(Recovery.self, from: Data(contentsOf: journal))
+        if saved.reconnect == nil, saved.reconnectGroup == nil,
+           let preset = saved.preset, let kept = saved.physical.first, kept.activeID != nil {
+            try restorePreset(preset, physical: kept, tag: saved.virtualTag, reconnectPort: false)
+            return
+        }
         if let group = saved.reconnectGroup {
             try Physical.switchGroup(group, on: true, until: now() + 10)
         }
