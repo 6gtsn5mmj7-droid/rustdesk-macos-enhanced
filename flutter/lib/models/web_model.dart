@@ -70,6 +70,8 @@ class PlatformFFI {
 
   static final PlatformFFI instance = PlatformFFI._();
 
+  ui.Size? macFullscreenSize() => null;
+
   static get localeName => window.navigator.language;
   RustdeskImpl get ffiBind => _ffiBind;
 

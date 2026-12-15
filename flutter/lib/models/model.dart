@@ -1556,7 +1556,8 @@ class FfiModel with ChangeNotifier {
       var last = lastUserDisplay ?? _pi.currentDisplay;
       _pendingMacDisplay = null;
       if (_macRemoteDesktop) {
-        final saved = bind.mainGetPeerFlutterOptionSync(id: peerId, k: MacDisplayPlan.key);
+        final saved = bind.mainGetPeerFlutterOptionSync(
+            id: macDisplayPeerId(peerId), k: MacDisplayPlan.key);
         macDisplays.start(evt, saved, parent.target?.inputModel.imageWidgetSize,
             _isMonitorWindow ? null : (request) {
           if (keyboard && !viewOnly && parent.target?.closed == false) {
@@ -4406,6 +4407,9 @@ class FFI {
     // If tabWindowId != null, this session is a "tab -> window" one.
     // Else this session is a new one.
     if (isNewPeer) {
+      if (isMacOS && connType == ConnType.defaultConn) {
+        prepareMacDisplayLogin(id);
+      }
       // ignore: unused_local_variable
       final addRes = bind.sessionAddSync(
         sessionId: sessionId,

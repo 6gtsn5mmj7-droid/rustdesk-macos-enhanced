@@ -134,6 +134,33 @@ extern "C" bool MacCheckAdminAuthorization() {
     return Elevate(NULL, NULL);
 }
 
+// Flutter's macOS display id is the NSScreenNumber of this view's window.
+extern "C" uint64_t MacFullscreenSize(uint32_t display) {
+    __block uint64_t result = 0;
+    auto readSize = ^{
+        // A new Flutter window can start before its first display metrics.
+        uint32_t target = display ? display :
+            [NSScreen.mainScreen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        for (NSScreen *screen in NSScreen.screens) {
+            if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] != target) continue;
+            NSSize size = screen.frame.size;
+            if (@available(macOS 12.0, *)) {
+                // The Dock and menu bar can be hidden. The camera housing cannot.
+                NSEdgeInsets safe = screen.safeAreaInsets;
+                size.width -= safe.left + safe.right;
+                size.height -= safe.top + safe.bottom;
+            }
+            if (size.width > 0 && size.height > 0) {
+                result = (uint64_t(size.width) << 32) | uint32_t(size.height);
+            }
+            break;
+        }
+    };
+    if (NSThread.isMainThread) readSize();
+    else dispatch_sync(dispatch_get_main_queue(), readSize);
+    return result;
+}
+
 // https://gist.github.com/briankc/025415e25900750f402235dbf1b74e42
 extern "C" float BackingScaleFactor(uint32_t display) {
     @autoreleasepool {

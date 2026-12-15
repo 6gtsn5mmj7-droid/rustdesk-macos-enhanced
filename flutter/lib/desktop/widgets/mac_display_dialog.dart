@@ -43,7 +43,7 @@ Future<void> showMacDisplaySettings(
             ? MacScreenMode.follow
             : MacScreenMode.preset,
       );
-  final screen = await macVisibleArea() ?? const Size(1728, 1080);
+  final screen = platformFFI.macFullscreenSize() ?? const Size(1728, 1080);
   if (!context.mounted || ffi?.closed == true) return;
   final result = await showDialog<String>(
     context: context,
@@ -418,6 +418,8 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
         ),
       ),
       const SizedBox(height: 6),
+      if (plan.usesLocal)
+        Text('跟随本机按全屏可用区域计算，不扣除程序坞。开启窗口跟随后，连接时会按实际画面调整。', style: hint),
       if (plan.usesLocal)
         toggle(
           '跟随远程窗口尺寸',

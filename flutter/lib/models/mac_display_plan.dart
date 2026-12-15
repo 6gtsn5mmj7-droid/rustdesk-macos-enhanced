@@ -2,14 +2,27 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui';
-import 'package:window_size/window_size.dart' as window_size;
 
-Future<Size?> macVisibleArea() async {
-  try {
-    return (await window_size.getWindowInfo()).screen?.visibleFrame.size;
-  } catch (_) {
-    // The platform channel may not yet have a screen during a window move.
-    return null;
+import 'platform_model.dart';
+
+// Match the peer key used by LoginConfigHandler.initialize.
+String macDisplayPeerId(String id) {
+  final parts = id.split('@');
+  final peer = parts.first.replaceFirst(RegExp(r'[/\\]r$'), '');
+  return parts.length == 1 ? peer : '$peer@${parts[1].split('?').first}';
+}
+
+// sessionAddSync snapshots the saved request, including sizes from older builds.
+void prepareMacDisplayLogin(String remoteId) {
+  final id = macDisplayPeerId(remoteId);
+  final saved = bind.mainGetPeerFlutterOptionSync(id: id, k: MacDisplayPlan.key);
+  final plan = MacDisplayPlan.decode(saved);
+  if (plan == null || !plan.dynamicMode || !plan.usesLocal) return;
+  final area = platformFFI.macFullscreenSize();
+  if (area == null || !plan.withinBudget(area)) return;
+  final updated = plan.refreshLoginSize(saved, area);
+  if (updated != null) {
+    bind.mainSetPeerFlutterOptionSync(id: id, k: MacDisplayPlan.key, v: updated);
   }
 }
 
@@ -29,7 +42,7 @@ String macSizeText(Size size) =>
     '${size.width.round()} × ${size.height.round()}';
 
 class MacScreenChoice {
-  // A null size means the controller's usable area, in logical points.
+  // A null size starts at the local fullscreen size, in logical points.
   Size? size;
   int scale;
   bool retina;
@@ -142,6 +155,28 @@ class MacDisplayPlan {
 
   bool get dynamicMode => mode == MacScreenMode.dynamic;
   bool get usesLocal => screens.any((s) => s.size == null);
+
+  // Change only the cached dimensions. Keep fixed screens and other options
+  // (including ones from a newer client) intact.
+  String? refreshLoginSize(String saved, Size area) {
+    final data = jsonDecode(saved);
+    final modes = data['request']['screens'];
+    if (modes is! List || modes.length != screens.length) return null;
+    var changed = false;
+    for (var i = 0; i < screens.length; i++) {
+      if (screens[i].size != null) continue;
+      final mode = modes[i];
+      if (mode is! Map || mode['width'] is! int || mode['height'] is! int) {
+        return null;
+      }
+      final size = screens[i].logical(area);
+      if (mode['width'] == size.width && mode['height'] == size.height) continue;
+      mode['width'] = size.width.toInt();
+      mode['height'] = size.height.toInt();
+      changed = true;
+    }
+    return changed ? jsonEncode(data) : null;
+  }
 
   bool withinBudget(Size area) =>
       !dynamicMode ||
@@ -282,9 +317,8 @@ class MacDisplaySession {
     sent['hdr'] = hdrActive;
     _lastRequest = jsonEncode(sent);
     if (plan.usesLocal && !plan.followWindow) {
-      macVisibleArea().then((area) {
-        if (area != null && identical(_plan, plan)) _submit(area);
-      });
+      final area = platformFFI.macFullscreenSize();
+      if (area != null) _submit(area);
     } else if (canvas != null) {
       resize(canvas);
     }

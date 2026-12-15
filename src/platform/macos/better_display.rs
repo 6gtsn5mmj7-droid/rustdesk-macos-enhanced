@@ -8,6 +8,15 @@ use hbb_common::tokio::{
     time::{timeout, Duration},
 };
 
+#[cfg(feature = "flutter")]
+#[no_mangle]
+pub extern "C" fn mac_fullscreen_size(display: u32) -> u64 {
+    extern "C" {
+        fn MacFullscreenSize(display: u32) -> u64;
+    }
+    unsafe { MacFullscreenSize(display) }
+}
+
 // Once per --server process, never on GUI open, login or a network retry.
 // Only the user's installer may register this job. Do not install or restart
 // a running helper (which may already be restoring the previous desktop).

@@ -52,6 +52,48 @@ class _Window extends Fake implements FFI {
 }
 
 void main() {
+  test('login uses the same display key for relay and server aliases', () {
+    expect(macDisplayPeerId('123/r@host?key=example'), '123@host');
+    expect(macDisplayPeerId(r'123\r'), '123');
+    expect(macDisplayPeerId('127.0.0.1:21118'), '127.0.0.1:21118');
+  });
+
+  testWidgets('fullscreen login avoids resizing the same Retina desktop',
+      (tester) async {
+    const fullscreen = Size(1728, 1084);
+    final plan = MacDisplayPlan(mode: MacScreenMode.dynamic, hdr: true);
+    final old = plan.encode(const Size(1728, 1046));
+    final saved = plan.refreshLoginSize(old, fullscreen)!;
+    expect(saved, plan.encode(fullscreen));
+    expect(plan.refreshLoginSize(saved, fullscreen), isNull);
+    expect(plan.screens.single.pixels(fullscreen), const Size(3456, 2168));
+    final updates = <String>[];
+    final session = MacDisplaySession();
+    session.start({
+      'mac_display_status': 'dynamic',
+      'mac_display_ids': '[42]',
+      'mac_virtual_hdr': 'true',
+    }, saved, const Size(1200, 800), updates.add);
+    await tester.pump(const Duration(milliseconds: 500));
+    session.resize(fullscreen);
+    await tester.pump(const Duration(seconds: 1));
+    expect(updates, isEmpty);
+    session.resize(const Size(1400, 900));
+    await tester.pump(const Duration(seconds: 1));
+    expect(jsonDecode(updates.single)['screens'][0]['height'], 900);
+    session.clear();
+  });
+
+  test('side Dock does not constrain the next login or change fixed screens', () {
+    final plan = MacDisplayPlan(mode: MacScreenMode.dynamic, screens: [
+      MacScreenChoice(scale: 125),
+      MacScreenChoice(size: const Size(1440, 900), retina: false),
+    ]);
+    const full = Size(1728, 1084);
+    final saved = plan.encode(const Size(1670, 1084));
+    expect(plan.refreshLoginSize(saved, full), plan.encode(full));
+  });
+
   test(
       'mixed Retina windows update textures even when logical bounds do not change',
       () async {

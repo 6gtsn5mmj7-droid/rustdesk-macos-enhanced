@@ -56,6 +56,30 @@ class PlatformFFI {
   PlatformFFI._();
 
   static final PlatformFFI instance = PlatformFFI._();
+
+  ui.Size? macFullscreenSize() {
+    if (!Platform.isMacOS) return null;
+    var display = 0;
+    try {
+      display = ui.PlatformDispatcher.instance.implicitView?.display.id ?? 0;
+    } catch (_) {
+      // FlutterView.display can throw before the first window metrics arrive.
+    }
+    try {
+      final read = DynamicLibrary.process().lookupFunction<
+          Uint64 Function(Uint32), int Function(int)>('mac_fullscreen_size');
+      final size = read(display);
+      if (size == 0) return null;
+      // The virtual display requires even dimensions. Stay inside the safe area.
+      final width = size >> 32;
+      final height = size & 0xffffffff;
+      return ui.Size((width & ~1).toDouble(), (height & ~1).toDouble());
+    } catch (e) {
+      debugPrint('Cannot read the macOS fullscreen size: $e');
+      return null;
+    }
+  }
+
   final _toAndroidChannel = const MethodChannel('mChannel');
 
   RustdeskImpl get ffiBind => _ffiBind;
