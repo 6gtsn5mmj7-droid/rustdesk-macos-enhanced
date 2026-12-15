@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#include <bitset>
 
 // All state and callbacks belong to the main run loop and one remote window.
 using Sender = bool (*)(uint16_t, bool);
@@ -16,9 +17,10 @@ struct Shortcut {
 };
 static Shortcut inputSource{kVK_Space, kVK_Control, kCGEventFlagMaskControl};
 static Shortcut switchApp{kVK_Tab, kVK_Command, kCGEventFlagMaskCommand};
+static std::bitset<kVK_UpArrow - kVK_LeftArrow + 1> controlArrows;
 static Sender sendKey;
 static NSInteger windowNumber;
-static CFMachPortRef tap;
+static CFMachPortRef tap, arrowTap;
 static CFRunLoopSourceRef source;
 static id localMonitor, resignObserver;
 static EventHotKeyRef spaceHotKey;
@@ -47,6 +49,10 @@ static bool press(Shortcut &s, CGKeyCode physicalKey) {
     return true;
 }
 
+static bool isArrow(int64_t code) {
+    return code >= kVK_LeftArrow && code <= kVK_UpArrow;
+}
+
 static bool consume(CGEventType type, CGEventRef event) {
     if (!event || !focused()) return false;
     // Local RustDesk server injection carries enigo::ENIGO_INPUT_EXTRA_VALUE.
@@ -58,6 +64,27 @@ static bool consume(CGEventType type, CGEventRef event) {
     if (!(flags & switchApp.flag)) finish(switchApp);
     if (type != kCGEventKeyDown && type != kCGEventKeyUp) return false;
     const auto code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    // Gesture software can put Control only on the arrow, with no modifier
+    // edges. A successful press already sent both edges to the remote Mac.
+    if (isArrow(code)) {
+        const auto index = code - kVK_LeftArrow;
+        if (type == kCGEventKeyUp) {
+            const bool consumed = controlArrows[index];
+            controlArrows.reset(index);
+            return consumed;
+        }
+        if (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat)) return controlArrows[index];
+        const auto mask = kCGEventFlagMaskControl | kCGEventFlagMaskCommand |
+            kCGEventFlagMaskShift | kCGEventFlagMaskAlternate;
+        controlArrows.reset(index);
+        if ((flags & mask) != kCGEventFlagMaskControl) return false;
+        // Keep hardware key holds and repeats on the normal keyboard path.
+        if (!CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID) &&
+            (CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, kVK_Control) ||
+             CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, kVK_RightControl))) return false;
+        controlArrows[index] = sendKey(code, true);
+        return controlArrows[index];
+    }
     // Optional app-specific remappers can use non-reserved keys while leaving
     // the physical modifiers down. Apple function-key events can include Fn.
     const bool alias = remappedFunctionKeys && (code == kVK_F18 || code == kVK_F19);
@@ -74,8 +101,13 @@ static bool consume(CGEventType type, CGEventRef event) {
     return (flags & mask) == s.flag && press(s, code);
 }
 
-static CGEventRef onTap(CGEventTapProxy, CGEventType type, CGEventRef event, void *) {
+static CGEventRef onTap(CGEventTapProxy, CGEventType type, CGEventRef event, void *context) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        controlArrows.reset();
+        if (context == &arrowTap) {
+            if (arrowTap) CGEventTapEnable(arrowTap, true);
+            return event;
+        }
         MacResetLeftModifiers();
         finish(inputSource);
         finish(switchApp);
@@ -83,7 +115,26 @@ static CGEventRef onTap(CGEventTapProxy, CGEventType type, CGEventRef event, voi
         if (tap) CGEventTapEnable(tap, true);
         return event;
     }
+    if (context == &arrowTap &&
+        (!event || !isArrow(CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode)))) return event;
     return consume(type, event) ? nullptr : event;
+}
+
+// Drivers can post directly to the session, after the HID tap but before
+// AppKit. Intercept arrows before the input source 1 grab drops their flags.
+static void startArrowTap() {
+    arrowTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+        CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp), onTap, &arrowTap);
+    if (!arrowTap) return;
+    auto runLoopSource = CFMachPortCreateRunLoopSource(nullptr, arrowTap, 0);
+    if (runLoopSource) {
+        CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, kCFRunLoopCommonModes);
+        CFRelease(runLoopSource);
+    } else {
+        CFMachPortInvalidate(arrowTap);
+        CFRelease(arrowTap);
+        arrowTap = nullptr;
+    }
 }
 
 static OSStatus onHotKey(EventHandlerCallRef, EventRef e, void *) {
@@ -104,6 +155,12 @@ static OSStatus onHotKey(EventHandlerCallRef, EventRef e, void *) {
 
 static void stopCapture() {
     MacStopLeftModifiers();
+    controlArrows.reset();
+    if (arrowTap) {
+        CFMachPortInvalidate(arrowTap);
+        CFRelease(arrowTap);
+        arrowTap = nullptr;
+    }
     if (spaceHotKey) { UnregisterEventHotKey(spaceHotKey); spaceHotKey = nullptr; }
     if (spaceHandler) { RemoveEventHandler(spaceHandler); spaceHandler = nullptr; }
     if (localMonitor) { [NSEvent removeMonitor:localMonitor]; localMonitor = nil; }
@@ -162,6 +219,7 @@ extern "C" int MacSetRemoteShortcuts(Sender send, bool reserveSpace, bool rearm,
                 tap = nullptr;
             }
         }
+        startArrowTap();
     }
     if (tap || localMonitor) MacStartLeftModifiers(leftSender);
     if (reserveSpace && !spaceHandler) {

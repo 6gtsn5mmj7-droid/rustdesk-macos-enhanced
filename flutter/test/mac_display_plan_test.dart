@@ -250,6 +250,7 @@ void main() {
       ),
     )));
     expect(find.text('当前视频 · SDR'), findsOneWidget);
+    expect(find.textContaining('显示助手 15'), findsNothing);
     images.setMacHDR(1, 'second');
     await tester.pump();
     expect(find.textContaining('10 位 HEVC'), findsOneWidget);
@@ -358,9 +359,18 @@ void main() {
     await choose('open');
     await choose('预设虚拟显示器');
     await choose('动态虚拟显示器');
+    expect(find.textContaining('Agent.'), findsNothing);
+    expect(find.text('下次连接时生效。'), findsOneWidget);
+    final follow = find.text('跟随远程窗口尺寸');
+    final hint = find.text('开启窗口跟随后，连接时会按实际画面调整。');
+    expect(tester.getTopLeft(hint).dy,
+        greaterThan(tester.getBottomLeft(follow).dy));
+    expect(tester.getBottomLeft(hint).dy,
+        lessThan(tester.getTopLeft(find.text('请求断开所有物理屏')).dy));
     expect(find.textContaining('3456 × 2160'), findsOneWidget);
     await choose('1 块');
     await choose('2 块');
+    expect(find.textContaining('旧客户端'), findsNothing);
     await choose('虚拟屏 2');
     await tester.ensureVisible(find.text('跟随本机').last);
     await tester.pumpAndSettle();
@@ -375,6 +385,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(hdr);
     await tester.pumpAndSettle();
+    expect(find.text('下次连接时生效。'), findsOneWidget);
     await choose('保存');
     final stored = MacDisplayPlan.decode(saved!)!;
     expect(stored.hdr, isTrue);

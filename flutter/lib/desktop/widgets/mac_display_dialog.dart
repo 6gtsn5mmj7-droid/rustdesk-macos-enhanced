@@ -129,9 +129,9 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
 
   static const modes = {
     MacScreenMode.follow: ['遵循被控端设置', '由远端显示助手按这台主控的自动切屏设置决定。'],
-    MacScreenMode.physical: ['物理显示器', '优先使用在线的物理主屏，不改变屏幕连接。显示助手 15 起无需配对。'],
+    MacScreenMode.physical: ['物理显示器', '优先使用在线的物理主屏，不改变屏幕连接。'],
     MacScreenMode.preset: ['预设虚拟显示器', '使用远端为此主控配对的 BetterDisplay 虚拟屏，保留当前分辨率。'],
-    MacScreenMode.dynamic: ['动态虚拟显示器', '按下面的设置创建临时桌面。Agent.14 起无需预先配对。'],
+    MacScreenMode.dynamic: ['动态虚拟显示器', '按下面的设置创建临时桌面。'],
   };
 
   Widget row(String label, Widget value, {IconData? icon}) => Padding(
@@ -282,11 +282,11 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
   String get videoHint {
     if (!canChangeHDR) return '请在有控制权限的原会话窗口中切换 HDR。';
     if (!widget.supportsVideo) {
-      return '远端不支持 HDR 视频，请检查系统版本、硬件和远端 RustDesk 版本。';
+      return '远端不支持 HDR 视频，请检查硬件和系统设置。';
     }
-    if (!canEnableHDR) return '当前连接不支持动态屏 HDR，请升级远端显示助手后重连。';
+    if (!canEnableHDR) return '当前连接不支持动态屏 HDR，请检查远端显示助手。';
     return '动态屏同步切换显示和视频传输，其他屏幕仅切换视频传输。'
-        '两端需 Apple 芯片、macOS 15 或更高版本及硬件编解码。编码选自动或 H.265，录屏时使用 SDR。';
+        '编码选自动或 H.265，录屏时使用 SDR。';
   }
 
   List<Widget> dynamicOptions() {
@@ -417,21 +417,21 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
         ),
       ),
       const SizedBox(height: 6),
-      if (plan.usesLocal)
-        Text('跟随本机按全屏可用区域计算，不扣除程序坞。开启窗口跟随后，连接时会按实际画面调整。', style: hint),
-      if (plan.usesLocal)
+      if (plan.usesLocal) ...[
+        Text('跟随本机按全屏可用区域计算，不扣除程序坞。', style: hint),
         toggle(
           '跟随远程窗口尺寸',
           plan.followWindow,
           (v) => setState(() => plan.followWindow = v),
         ),
+        Text('开启窗口跟随后，连接时会按实际画面调整。', style: hint),
+      ],
       toggle(
         '请求断开所有物理屏',
         plan.disconnect,
         (v) => setState(() => plan.disconnect = v),
       ),
       Text('虚拟屏就绪后断开远端所有在线物理屏。需要远端助手允许及 BetterDisplay 支持。', style: hint),
-      if (count > 1) Text('多屏同时采集时，旧客户端接入可能将画质降至 1×。', style: hint),
       if (!plan.withinBudget(area))
         Text(
           '总像素超过 3200 万，请减小尺寸、减少屏幕或关闭部分 Retina。',
@@ -442,11 +442,7 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
 
   String get footer {
     final session = widget.session;
-    if (session == null) {
-      return plan.dynamicMode && plan.hdr
-          ? '下次连接时生效。动态屏 HDR 需要显示助手 14 或更高版本，广色域需要显示助手 16 或更高版本。'
-          : '下次连接时生效，动态屏需要远端 Enhanced.8 和显示助手 Agent.12。';
-    }
+    if (session == null) return '下次连接时生效。';
     if (session.canApply(plan)) {
       return canEnableHDR
           ? '本次会话可调整尺寸、缩放、Retina、HDR、刷新率和排列。'

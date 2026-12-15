@@ -51,22 +51,24 @@ extern "C" fn forward_shortcut(code: u16, start_modifier: bool) -> bool {
         return false;
     };
     // Flush the former owner's modifier even if focus or view-only changed.
-    let (key, binding_modifier, modifier, remote_key) = match code {
+    let (key, binding_modifier, legacy) = match code {
         rdev::kVK_Control => {
             return queue_keys(&session, [modifier_edge(ControlKey::Control, false)])
         }
         rdev::kVK_Command => return queue_keys(&session, [modifier_edge(ControlKey::Meta, false)]),
+        rdev::kVK_LeftArrow => ("arrow_left", shortcuts::Modifier::Ctrl, None),
+        rdev::kVK_RightArrow => ("arrow_right", shortcuts::Modifier::Ctrl, None),
+        rdev::kVK_UpArrow => ("arrow_up", shortcuts::Modifier::Ctrl, None),
+        rdev::kVK_DownArrow => ("arrow_down", shortcuts::Modifier::Ctrl, None),
         rdev::kVK_Space => (
             "space",
             shortcuts::Modifier::Ctrl,
-            ControlKey::Control,
-            ControlKey::Space,
+            Some((ControlKey::Control, ControlKey::Space)),
         ),
         rdev::kVK_Tab => (
             "tab",
             shortcuts::Modifier::Primary,
-            ControlKey::Meta,
-            ControlKey::Tab,
+            Some((ControlKey::Meta, ControlKey::Tab)),
         ),
         _ => return false,
     };
@@ -76,6 +78,9 @@ extern "C" fn forward_shortcut(code: u16, start_modifier: bool) -> bool {
     {
         return false;
     }
+    let Some((modifier, remote_key)) = legacy else {
+        return queue_keys(&session, control_arrow_events(code));
+    };
     queue_keys(
         &session,
         start_modifier
@@ -83,6 +88,17 @@ extern "C" fn forward_shortcut(code: u16, start_modifier: bool) -> bool {
             .into_iter()
             .chain(std::iter::once(shortcut_press(remote_key, modifier))),
     )
+}
+
+fn control_arrow_events(code: u16) -> [KeyEvent; 2] {
+    // A gesture has no physical Control release. Clear its flag on key-up
+    // without sending a separate Control key that could get stuck.
+    const PHYSICAL: u8 = 16;
+    const CTRL: u8 = 1;
+    [
+        left_key_event(code, 0, PHYSICAL | CTRL, true),
+        left_key_event(code, 0, PHYSICAL, false),
+    ]
 }
 
 // Only the virtual modifiers belonging to the exact canvas may decorate its
@@ -469,6 +485,24 @@ mod tests {
                     expected
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gesture_arrows_carry_control_without_a_separate_modifier_key() {
+        for code in [
+            rdev::kVK_RightArrow,
+            rdev::kVK_LeftArrow,
+            rdev::kVK_UpArrow,
+            rdev::kVK_DownArrow,
+        ] {
+            let [down, up] = control_arrow_events(code);
+            for event in [&down, &up] {
+                assert_eq!(event.mode.enum_value(), Ok(KeyboardMode::Map));
+                assert_eq!(event.chr(), u32::from(code));
+            }
+            assert_eq!((down.down, down.macos_shortcut_modifiers), (true, Some(1)));
+            assert_eq!((up.down, up.macos_shortcut_modifiers), (false, Some(0)));
         }
     }
 
