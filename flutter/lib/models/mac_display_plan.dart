@@ -5,6 +5,13 @@ import 'dart:ui';
 
 import 'platform_model.dart';
 
+// Stay inside an odd-sized safe area, both at login and when Flutter later
+// reports the same unrounded fullscreen canvas. Keep windowed rounding intact.
+Size macDisplayArea(Size fullscreen, [Size? canvas]) {
+  if (canvas != null && canvas != fullscreen) return canvas;
+  return Size((fullscreen.width ~/ 2) * 2.0, (fullscreen.height ~/ 2) * 2.0);
+}
+
 // Match the peer key used by LoginConfigHandler.initialize.
 String macDisplayPeerId(String id) {
   final parts = id.split('@');
@@ -18,8 +25,10 @@ void prepareMacDisplayLogin(String remoteId) {
   final saved = bind.mainGetPeerFlutterOptionSync(id: id, k: MacDisplayPlan.key);
   final plan = MacDisplayPlan.decode(saved);
   if (plan == null || !plan.dynamicMode || !plan.usesLocal) return;
-  final area = platformFFI.macFullscreenSize();
-  if (area == null || !plan.withinBudget(area)) return;
+  final screen = platformFFI.macFullscreenSize();
+  if (screen == null) return;
+  final area = macDisplayArea(screen);
+  if (!plan.withinBudget(area)) return;
   final updated = plan.refreshLoginSize(saved, area);
   if (updated != null) {
     bind.mainSetPeerFlutterOptionSync(id: id, k: MacDisplayPlan.key, v: updated);
@@ -317,8 +326,8 @@ class MacDisplaySession {
     sent['hdr'] = hdrActive;
     _lastRequest = jsonEncode(sent);
     if (plan.usesLocal && !plan.followWindow) {
-      final area = platformFFI.macFullscreenSize();
-      if (area != null) _submit(area);
+      final screen = platformFFI.macFullscreenSize();
+      if (screen != null) _submit(macDisplayArea(screen));
     } else if (canvas != null) {
       resize(canvas);
     }
@@ -351,7 +360,12 @@ class MacDisplaySession {
     _canvas = canvas;
     _timer?.cancel();
     if (_plan?.usesLocal != true || _plan?.followWindow != true) return;
-    _timer = Timer(const Duration(milliseconds: 750), () => _submit(canvas));
+    _timer = Timer(const Duration(milliseconds: 750), () {
+      final screen = canvas.width % 2 == 0 && canvas.height % 2 == 0
+          ? null
+          : platformFFI.macFullscreenSize();
+      _submit(screen == null ? canvas : macDisplayArea(screen, canvas));
+    });
   }
 
   void _submit(Size area) {

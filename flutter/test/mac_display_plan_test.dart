@@ -61,6 +61,11 @@ void main() {
   testWidgets('fullscreen login avoids resizing the same Retina desktop',
       (tester) async {
     const fullscreen = Size(1728, 1084);
+    const oddSafeArea = Size(1728, 1085);
+    expect(macDisplayArea(oddSafeArea), fullscreen);
+    expect(macDisplayArea(oddSafeArea, oddSafeArea), fullscreen);
+    expect(macDisplayArea(oddSafeArea, const Size(1559, 891)),
+        const Size(1559, 891));
     final plan = MacDisplayPlan(mode: MacScreenMode.dynamic, hdr: true);
     final old = plan.encode(const Size(1728, 1046));
     final saved = plan.refreshLoginSize(old, fullscreen)!;

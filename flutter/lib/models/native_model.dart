@@ -70,10 +70,7 @@ class PlatformFFI {
           Uint64 Function(Uint32), int Function(int)>('mac_fullscreen_size');
       final size = read(display);
       if (size == 0) return null;
-      // The virtual display requires even dimensions. Stay inside the safe area.
-      final width = size >> 32;
-      final height = size & 0xffffffff;
-      return ui.Size((width & ~1).toDouble(), (height & ~1).toDouble());
+      return ui.Size((size >> 32).toDouble(), (size & 0xffffffff).toDouble());
     } catch (e) {
       debugPrint('Cannot read the macOS fullscreen size: $e');
       return null;

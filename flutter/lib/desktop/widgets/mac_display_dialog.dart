@@ -74,7 +74,8 @@ Future<void> showMacDisplaySettings(
   if (!ffi.closed) {
     ffi.ffiModel.macDisplays.save(
       result,
-      plan.followWindow ? ffi.inputModel.imageWidgetSize ?? screen : screen,
+      macDisplayArea(
+          screen, plan.followWindow ? ffi.inputModel.imageWidgetSize : null),
     );
   }
 }
@@ -110,7 +111,7 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
   MacDisplayPlan get plan => widget.plan;
   MacScreenChoice get choice => plan.screens[index];
   Size get area =>
-      plan.followWindow ? widget.canvas ?? widget.screen : widget.screen;
+      macDisplayArea(widget.screen, plan.followWindow ? widget.canvas : null);
   ColorScheme get colors => Theme.of(context).colorScheme;
   TextStyle get hint => Theme.of(context).textTheme.bodySmall!.copyWith(
         fontSize: 12,
