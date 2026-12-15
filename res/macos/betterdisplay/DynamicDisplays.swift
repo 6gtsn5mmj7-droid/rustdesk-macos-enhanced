@@ -396,14 +396,15 @@ final class DynamicDisplays {
     private func reconnectOriginal(_ screen: Physical, state: DynamicJournal, until end: Double) throws {
         // A pending unplug still needs a confirmed on. Otherwise avoid
         // waiting for BetterDisplay's profile scan once Quartz is ready.
+        let direct = state.disconnectBeforeVirtual == true
         guard state.original.count == 1, state.original[0].uuid == screen.uuid,
-              screen.activeID == nil, !screens.isEmpty || state.disconnectBeforeVirtual == true else {
+              direct || (screen.activeID == nil && !screens.isEmpty) else {
             try screen.setConnected(true, until: end, dynamic: true)
             return
         }
         // Restore the same single-display configuration in reverse. Never
         // wait indefinitely to reconnect if WindowServer delays removal.
-        if state.disconnectBeforeVirtual == true, screen.onlineID == nil,
+        if direct, screen.onlineID == nil,
            let online = PresetIdentity.online(), Set(online) == Set(ids) {
             let deadline = now() + 1
             screens.removeAll()
@@ -412,10 +413,22 @@ final class DynamicDisplays {
             }
         }
         _ = try bd(["set"] + screen.selector + ["-connected=on"], until: end, commandLimit: 7)
+        var readySince: Double?
         repeat {
             if let id = screen.activeID, !ids.contains(id), CGDisplayIsOnline(id) > 0,
                CGDisplayIsInMirrorSet(id) == 0, let mode = CGDisplayCopyDisplayMode(id),
-               mode.width > 0, mode.height > 0 { return }
+               mode.width > 0, mode.height > 0 {
+                // HDMI can come back for half a second, then re-enumerate
+                // after leaving the headless framebuffer. Keep the journal.
+                if !direct { return }
+                if let readySince {
+                    if now() - readySince >= 0.8 { return }
+                } else {
+                    readySince = now()
+                }
+            } else {
+                readySince = nil
+            }
             usleep(40_000)
         } while now() < end
         throw DisplayError("Waiting for original physical display mode")
