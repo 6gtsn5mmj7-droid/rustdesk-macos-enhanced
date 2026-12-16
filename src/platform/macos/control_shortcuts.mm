@@ -100,8 +100,13 @@ static bool consumeLogiF11(CGEventType type, CGEventRef event) {
     const auto flags = CGEventGetFlags(event);
     constexpr auto chord = kCGEventFlagMaskControl | kCGEventFlagMaskAlternate;
     constexpr auto mask = chord | kCGEventFlagMaskShift | kCGEventFlagMaskCommand;
+    constexpr auto device = NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK |
+        NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK | NX_DEVICELCMDKEYMASK |
+        NX_DEVICERCMDKEYMASK | NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK;
     if (type == kCGEventFlagsChanged) {
-        if (pid == logiF11Owner && !(flags & (mask | kCGEventFlagMaskSecondaryFn)))
+        const auto code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+        if (pid == logiF11Owner && !(flags & (mask | device | kCGEventFlagMaskSecondaryFn)) &&
+            (code < kVK_RightCommand || code > kVK_Function))
             finishLogiF11(true, true);
         return false;
     }
@@ -120,10 +125,7 @@ static bool consumeLogiF11(CGEventType type, CGEventRef event) {
     }
     if (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat))
         return logiF11Owner == pid && !logiF11Release;
-    if ((flags & (mask | NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK |
-                  NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK |
-                  NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK |
-                  NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK)) ||
+    if ((flags & (mask | device)) ||
         !(flags & kCGEventFlagMaskSecondaryFn) ||
         CGEventGetIntegerValueField(event, kCGEventSourceUserData) != 0 ||
         CGEventGetIntegerValueField(event, kCGEventSourceStateID) != kCGEventSourceStateHIDSystemState)
@@ -209,7 +211,17 @@ static CGEventRef onTap(CGEventTapProxy, CGEventType type, CGEventRef event, voi
         if (tap) CGEventTapEnable(tap, true);
         return event;
     }
-    if (!context && type != kCGEventKeyDown && consumeLogiF11(type, event)) return nullptr;
+    if (!context && logiF11Owner && event) {
+        if (type == kCGEventKeyDown &&
+            CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) == kVK_F11 &&
+            CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID) == logiF11Owner &&
+            CGEventGetIntegerValueField(event, kCGEventSourceUserData) != 100 &&
+            !CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat)) {
+            finishLogiF11(logiF11Release != nil);
+        } else if (type != kCGEventKeyDown && consumeLogiF11(type, event)) {
+            return nullptr;
+        }
+    }
     if (context == &arrowTap) {
         if (!event) return event;
         if (type == (CGEventType)NSEventTypeSystemDefined)
