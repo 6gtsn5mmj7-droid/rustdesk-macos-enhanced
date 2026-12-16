@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import <IOKit/hidsystem/IOLLEvent.h>
 #include <algorithm>
 #include <bitset>
 #include <set>
@@ -8,6 +9,7 @@
 // All state and callbacks belong to the main run loop and one remote window.
 using Sender = bool (*)(uint16_t, bool);
 using LeftKeySender = bool (*)(uint16_t,uint32_t,uint8_t,bool,bool);
+using LogiF11Sender = bool (*)(bool, bool);
 extern "C" void MacStartLeftModifiers(LeftKeySender);
 extern "C" void MacStopLeftModifiers();
 extern "C" void MacResetLeftModifiers();
@@ -24,6 +26,7 @@ static Shortcut inputSource{kVK_Space, kVK_Control, kCGEventFlagMaskControl};
 static Shortcut switchApp{kVK_Tab, kVK_Command, kCGEventFlagMaskCommand};
 static std::bitset<kVK_UpArrow - kVK_LeftArrow + 1> controlArrows;
 static Sender sendKey;
+static LogiF11Sender sendLogiF11;
 static NSInteger windowNumber;
 static CFMachPortRef tap, arrowTap;
 static CFRunLoopSourceRef source;
@@ -58,6 +61,83 @@ static bool press(Shortcut &s, CGKeyCode physicalKey) {
 
 static bool isArrow(int64_t code) {
     return code >= kVK_LeftArrow && code <= kVK_UpArrow;
+}
+
+// On the two-button Options+ profile both HID events are bare F11. Only
+// the Control+Option one has a trailing flags reset from the driver.
+// With BetterTouchTool running the click may not reach Session at all.
+static pid_t logiF11Owner;
+static NSTimer *logiF11Release;
+static bool logiF11Modified;
+
+static void finishLogiF11(bool deliver, bool reset = false) {
+    const bool modified = logiF11Modified || reset;
+    [logiF11Release invalidate];
+    logiF11Release = nil;
+    logiF11Owner = 0;
+    logiF11Modified = false;
+    if (deliver && sendLogiF11 && focused()) sendLogiF11(true, modified);
+}
+
+static CGEventFlags logiModifiers() {
+    const auto hid = kCGEventSourceStateHIDSystemState;
+    auto flags = CGEventSourceFlagsState(hid);
+    if (CGEventSourceKeyState(hid, kVK_Control) || CGEventSourceKeyState(hid, kVK_RightControl))
+        flags |= kCGEventFlagMaskControl;
+    if (CGEventSourceKeyState(hid, kVK_Option) || CGEventSourceKeyState(hid, kVK_RightOption))
+        flags |= kCGEventFlagMaskAlternate;
+    return flags;
+}
+
+static bool consumeLogiF11(CGEventType type, CGEventRef event) {
+    if (!sendLogiF11 || !event) return false;
+    if (type == kCGEventFlagsChanged) {
+        if (!logiF11Release) return false;
+    } else if ((type != kCGEventKeyDown && type != kCGEventKeyUp) ||
+               CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) != kVK_F11) return false;
+    const auto pid = (pid_t)CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID);
+    if (pid <= 0 || CGEventGetIntegerValueField(event, kCGEventSourceUserData) == 100) return false;
+    const auto flags = CGEventGetFlags(event);
+    constexpr auto chord = kCGEventFlagMaskControl | kCGEventFlagMaskAlternate;
+    constexpr auto mask = chord | kCGEventFlagMaskShift | kCGEventFlagMaskCommand;
+    if (type == kCGEventFlagsChanged) {
+        if (pid == logiF11Owner && !(flags & (mask | kCGEventFlagMaskSecondaryFn)))
+            finishLogiF11(true, true);
+        return false;
+    }
+    if (type == kCGEventKeyUp) {
+        if (pid != logiF11Owner || logiF11Release) return false;
+        if (logiF11Modified || (flags & mask) == chord || (logiModifiers() & mask) == chord) {
+            finishLogiF11(true, true);
+        } else {
+            // The driver's flags-up followed F11-up by 20 ms on the MacBook.
+            logiF11Release = [NSTimer timerWithTimeInterval:0.060 repeats:NO block:^(NSTimer *) {
+                finishLogiF11(true);
+            }];
+            [NSRunLoop.mainRunLoop addTimer:logiF11Release forMode:NSRunLoopCommonModes];
+        }
+        return true;
+    }
+    if (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat))
+        return logiF11Owner == pid && !logiF11Release;
+    if ((flags & (mask | NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK |
+                  NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK |
+                  NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK |
+                  NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK)) ||
+        !(flags & kCGEventFlagMaskSecondaryFn) ||
+        CGEventGetIntegerValueField(event, kCGEventSourceUserData) != 0 ||
+        CGEventGetIntegerValueField(event, kCGEventSourceStateID) != kCGEventSourceStateHIDSystemState)
+        return false;
+    const auto mods = logiModifiers() & mask;
+    if (mods && mods != chord) return false;
+    auto app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (![app.bundleIdentifier hasPrefix:@"com.logi."] || !focused() ||
+        ![NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.hegenberg.BetterTouchTool"].count ||
+        !sendLogiF11(false, false)) return false;
+    if (logiF11Owner) finishLogiF11(logiF11Release != nil);
+    logiF11Owner = pid;
+    logiF11Modified = mods == chord;
+    return true;
 }
 
 static bool consume(CGEventType type, CGEventRef event) {
@@ -109,6 +189,7 @@ static bool consume(CGEventType type, CGEventRef event) {
 }
 
 static void resetHIDKeys() {
+    finishLogiF11(false);
     controlArrows.reset();
     MacResetLeftModifiers();
     finish(inputSource);
@@ -128,6 +209,7 @@ static CGEventRef onTap(CGEventTapProxy, CGEventType type, CGEventRef event, voi
         if (tap) CGEventTapEnable(tap, true);
         return event;
     }
+    if (!context && type != kCGEventKeyDown && consumeLogiF11(type, event)) return nullptr;
     if (context == &arrowTap) {
         if (!event) return event;
         if (type == (CGEventType)NSEventTypeSystemDefined)
@@ -135,7 +217,9 @@ static CGEventRef onTap(CGEventTapProxy, CGEventType type, CGEventRef event, voi
         const auto code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
         if (!isArrow(code) && !MacSessionShortcut(code, CGEventGetFlags(event))) return event;
     }
-    return consume(type, event) ? nullptr : event;
+    if (consume(type, event)) return nullptr;
+    if (!context && type == kCGEventKeyDown && consumeLogiF11(type, event)) return nullptr;
+    return event;
 }
 
 // Drivers can post directly to the session, after the HID tap but before
@@ -272,6 +356,8 @@ static OSStatus onHotKey(EventHandlerCallRef, EventRef e, void *) {
 }
 
 static void stopCapture() {
+    finishLogiF11(false);
+    sendLogiF11 = nullptr;
     [hidCheck invalidate];
     hidCheck = nil;
     keyboardFilters.clear();
@@ -297,7 +383,8 @@ static void stopCapture() {
     sendKey = nullptr;
 }
 
-extern "C" int MacSetRemoteShortcuts(Sender send, bool reserveSpace, bool rearm, LeftKeySender leftSender) {
+extern "C" int MacSetRemoteShortcuts(Sender send, bool reserveSpace, bool rearm, LeftKeySender leftSender,
+                                     LogiF11Sender logiSender = nullptr) {
     if (!send) { stopCapture(); windowNumber = 0; return 0; }
     NSWindow *window = NSApp.keyWindow;
     if (!NSApp.active) return -1;
@@ -305,6 +392,7 @@ extern "C" int MacSetRemoteShortcuts(Sender send, bool reserveSpace, bool rearm,
     if ((sendKey || rearm) && windowNumber != window.windowNumber) return -3;
     if (!sendKey) {
         sendKey = send;
+        sendLogiF11 = logiSender;
         windowNumber = window.windowNumber;
         remappedFunctionKeys = [NSUserDefaults.standardUserDefaults boolForKey:@"RustDeskRemappedSystemShortcuts"];
         resignObserver = [NSNotificationCenter.defaultCenter

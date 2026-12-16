@@ -16,6 +16,7 @@ extern "C" {
         reserve_space: bool,
         rearm: bool,
         left_sender: Option<extern "C" fn(u16, u32, u8, bool, bool) -> bool>,
+        logi_sender: Option<extern "C" fn(bool, bool) -> bool>,
     ) -> i32;
     pub(crate) fn MacInitLeftModifiers();
     fn MacBeginRemoteActivity() -> usize;
@@ -90,6 +91,41 @@ extern "C" fn forward_shortcut(code: u16, start_modifier: bool) -> bool {
     )
 }
 
+extern "C" fn forward_logi_f11(commit: bool, modified: bool) -> bool {
+    use crate::flutter;
+    let Some(id) = OWNER.with(Cell::get) else {
+        return false;
+    };
+    let Some(session) = flutter::sessions::get_session_by_session_id(&id) else {
+        return false;
+    };
+    if id != flutter::get_cur_session_id() || !can_control_mac(&session) || local_f11_binding() {
+        return false;
+    }
+    // Check eligibility before taking the HID down and again at delivery.
+    !commit || queue_keys(&session, logi_f11_events(modified))
+}
+
+fn local_f11_binding() -> bool {
+    use crate::keyboard::shortcuts;
+    shortcuts::match_normalized(
+        "f11",
+        &[shortcuts::Modifier::Ctrl, shortcuts::Modifier::Alt],
+        &shortcuts::current(),
+    )
+    .is_some()
+}
+
+fn logi_f11_events(modified: bool) -> [KeyEvent; 2] {
+    const PHYSICAL: u8 = 16;
+    const CTRL_OPTION: u8 = 3;
+    let flags = if modified { CTRL_OPTION } else { 0 };
+    [
+        left_key_event(rdev::kVK_F11, 0, PHYSICAL | flags, true),
+        left_key_event(rdev::kVK_F11, 0, PHYSICAL, false),
+    ]
+}
+
 fn control_arrow_events(code: u16) -> [KeyEvent; 2] {
     // A gesture has no physical Control release. Clear its flag on key-up
     // without sending a separate Control key that could get stuck.
@@ -120,7 +156,7 @@ extern "C" fn forward_left_key(
     down: bool,
     cleanup: bool,
 ) -> bool {
-    use crate::{flutter, keyboard::shortcuts};
+    use crate::flutter;
     let Some(id) = OWNER.with(Cell::get) else {
         return false;
     };
@@ -130,16 +166,7 @@ extern "C" fn forward_left_key(
     if !cleanup && (id != flutter::get_cur_session_id() || !can_control_mac(&session)) {
         return false;
     }
-    if down
-        && code == rdev::kVK_F11
-        && mask & 15 == 3
-        && shortcuts::match_normalized(
-            "f11",
-            &[shortcuts::Modifier::Ctrl, shortcuts::Modifier::Alt],
-            &shortcuts::current(),
-        )
-        .is_some()
-    {
+    if down && code == rdev::kVK_F11 && mask & 15 == 3 && local_f11_binding() {
         return false;
     }
     let event = left_key_event(code, character, mask, down);
@@ -292,6 +319,7 @@ fn arm_native_capture(rearm: bool) {
             reserve,
             rearm,
             Some(forward_left_key),
+            Some(forward_logi_f11),
         )
     };
     if status < 0 {
@@ -378,7 +406,7 @@ fn release_capture(id: SessionID) {
     OWNER.with(|owner| {
         if owner.get() == Some(id) {
             unsafe {
-                MacSetRemoteShortcuts(None, false, false, None);
+                MacSetRemoteShortcuts(None, false, false, None, None);
             }
             owner.set(None);
             *LEFT_MOUSE_MODIFIERS.lock().unwrap() = None;
@@ -524,6 +552,22 @@ mod tests {
                     expected
                 );
             }
+        }
+    }
+
+    #[test]
+    fn logi_f11_preserves_show_desktop_and_only_adds_control_option_for_the_ring() {
+        for (modified, mask) in [(false, 0), (true, 3)] {
+            let [down, up] = logi_f11_events(modified);
+            for key in [&down, &up] {
+                assert_eq!(key.mode.enum_value(), Ok(KeyboardMode::Map));
+                assert_eq!(key.chr(), 103);
+            }
+            assert_eq!(
+                (down.down, down.macos_shortcut_modifiers),
+                (true, Some(mask))
+            );
+            assert_eq!((up.down, up.macos_shortcut_modifiers), (false, Some(0)));
         }
     }
 
