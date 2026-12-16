@@ -2,6 +2,7 @@
 // All input state is confined to the main run loop and the owning canvas.
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import <IOKit/hidsystem/IOLLEvent.h>
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -88,6 +89,16 @@ static uint8_t realModifiers(CGEventFlags flags) {
            ((flags & kCGEventFlagMaskShift) ? shift : 0);
 }
 
+// At the HID tap a remapper may supply just the left/right device bits.
+// F11 itself often carries SecondaryFn, including on the MacBook top row.
+static uint8_t f11Modifiers(CGEventFlags flags) {
+    return realModifiers(flags) |
+           ((flags & (NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK)) ? control : 0) |
+           ((flags & (NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK)) ? option : 0) |
+           ((flags & (NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK)) ? command : 0) |
+           ((flags & (NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK)) ? shift : 0);
+}
+
 static void finishKeys(uint8_t mask, bool globeOnly = false) {
     for (auto &entry : keys) {
         if (!entry.second.released && (!globeOnly || entry.second.encoding == globeCode)) {
@@ -169,7 +180,7 @@ extern "C" bool MacConsumeLeftKey(CGEventType type, CGEventRef event) {
     const auto code = static_cast<CGKeyCode>(CGEventGetIntegerValueField(event,kCGKeyboardEventKeycode));
     const bool down = type == kCGEventKeyDown;
     const auto flags = CGEventGetFlags(event);
-    const uint8_t real = realModifiers(flags);
+    const uint8_t real = code == kVK_F11 ? f11Modifiers(flags) : realModifiers(flags);
     if (useCarriers && code == kVK_F20) {
         if (down) {
             if (globe == Globe::up && !CGEventGetIntegerValueField(event,kCGKeyboardEventAutorepeat)) {
@@ -235,6 +246,8 @@ extern "C" bool MacConsumeLeftKey(CGEventType type, CGEventRef event) {
     if (down && (code <= kVK_Escape || code == kVK_F11) &&
         CGEventGetIntegerValueField(event,kCGKeyboardEventAutorepeat)) {
         if (existing == keys.end()) return false;
+        if (code == kVK_F11 && (controlOptionF11 || existing->second.encoding == physicalCode))
+            return true;
         if (existing->second.encoding == physicalCode && !native) return true;
     }
     if (!down || (!held && globe == Globe::up && !native)) return false;

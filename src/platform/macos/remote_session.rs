@@ -306,6 +306,9 @@ fn arm_native_capture(rearm: bool) {
             }
         );
     } else {
+        if status & 1 == 0 {
+            warn_missing_keyboard_tap();
+        }
         hbb_common::throttled_log!(
             std::time::Duration::from_secs(30),
             info,
@@ -315,6 +318,30 @@ fn arm_native_capture(rearm: bool) {
             status & 4 != 0,
             status & 8 != 0
         );
+    }
+}
+
+fn warn_missing_keyboard_tap() {
+    use serde_json::json;
+    static NOTICE: std::sync::Once = std::sync::Once::new();
+
+    let Some(id) = OWNER.with(Cell::get) else {
+        return;
+    };
+    let Some(session) = crate::flutter::sessions::get_session_by_session_id(&id) else {
+        return;
+    };
+    if id == crate::flutter::get_cur_session_id() && can_control_mac(&session) {
+        NOTICE.call_once(|| {
+            session.ui_handler.push_event_to(
+                "toast",
+                &[
+                    ("text", json!("⌃⌥F11 可能被本机拦截。请在主控 Mac 的「隐私与安全性」中检查 RustDesk 的「辅助功能」和「输入监控」，然后重新打开 RustDesk。")),
+                    ("dur_msec", json!(8000)),
+                ],
+                &[&id],
+            );
+        });
     }
 }
 

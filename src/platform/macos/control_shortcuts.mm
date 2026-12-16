@@ -1,6 +1,9 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#include <algorithm>
 #include <bitset>
+#include <set>
+#include <unistd.h>
 
 // All state and callbacks belong to the main run loop and one remote window.
 using Sender = bool (*)(uint16_t, bool);
@@ -24,6 +27,8 @@ static Sender sendKey;
 static NSInteger windowNumber;
 static CFMachPortRef tap, arrowTap;
 static CFRunLoopSourceRef source;
+static NSTimer *hidCheck;
+static std::set<uint32_t> keyboardFilters;
 static id localMonitor, resignObserver;
 static EventHotKeyRef spaceHotKey;
 static EventHandlerRef spaceHandler;
@@ -103,18 +108,23 @@ static bool consume(CGEventType type, CGEventRef event) {
     return (flags & mask) == s.flag && press(s, code);
 }
 
+static void resetHIDKeys() {
+    controlArrows.reset();
+    MacResetLeftModifiers();
+    finish(inputSource);
+    finish(switchApp);
+    inputSource.heldKey = switchApp.heldKey = -1;
+}
+
 static CGEventRef onTap(CGEventTapProxy, CGEventType type, CGEventRef event, void *context) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        controlArrows.reset();
         if (context == &arrowTap) {
+            controlArrows.reset();
             MacResetSessionShortcuts();
             if (arrowTap) CGEventTapEnable(arrowTap, true);
             return event;
         }
-        MacResetLeftModifiers();
-        finish(inputSource);
-        finish(switchApp);
-        inputSource.heldKey = switchApp.heldKey = -1;
+        resetHIDKeys();
         if (tap) CGEventTapEnable(tap, true);
         return event;
     }
@@ -143,6 +153,96 @@ static void startArrowTap() {
     }
 }
 
+static void stopHIDTap() {
+    if (!tap) return;
+    CFMachPortInvalidate(tap);
+    CFRunLoopRemoveSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+    CFRelease(source);
+    CFRelease(tap);
+    tap = nullptr;
+    source = nullptr;
+}
+
+static NSEventMask shortcutMask() {
+    NSEventMask mask = NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged;
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"RustDeskForwardLeftModifiers"])
+        mask |= NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown |
+                NSEventMaskSystemDefined;
+    return mask;
+}
+
+static bool installHIDTap() {
+    auto next = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+        shortcutMask(), onTap, nullptr);
+    if (!next) return false;
+    auto nextSource = CFMachPortCreateRunLoopSource(nullptr, next, 0);
+    if (!nextSource) {
+        CFMachPortInvalidate(next);
+        CFRelease(next);
+        return false;
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), nextSource, kCFRunLoopCommonModes);
+    CGEventTapEnable(next, true);
+    stopHIDTap();
+    tap = next;
+    source = nextSource;
+    return true;
+}
+
+// A global hotkey tool can insert a new HID filter after the canvas took
+// focus. If it eats F11, neither the Session tap nor AppKit gets a second
+// chance. Compare registrations, not list order or application names.
+static bool inspectHIDTap(std::set<uint32_t> &filters) {
+    constexpr auto keys = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+    constexpr auto required = keys | CGEventMaskBit(kCGEventFlagsChanged);
+    constexpr auto keyboardOnly = required | NSEventMaskSystemDefined;
+    CGEventTapInformation list[128];
+    uint32_t count = 0;
+    if (CGGetEventTapList(128, list, &count) != kCGErrorSuccess || count > 128)
+        return AXIsProcessTrusted();
+    bool keyboard = false, blockingInput = false;
+    const auto self = getpid();
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &t = list[i];
+        if (t.tapPoint != kCGHIDEventTap || !t.enabled || t.options != kCGEventTapOptionDefault ||
+            !(t.eventsOfInterest & keys)) continue;
+        if (t.tappingProcess == self) {
+            keyboard |= (t.eventsOfInterest & required) == required;
+        } else if (!(t.eventsOfInterest & ~keyboardOnly)) {
+            filters.insert(t.eventTapID);
+        }
+        // Do not re-prioritize hotkeys over input blockers such as the
+        // receiver's privacy mode, even if a hotkey tool starts meanwhile.
+        if (t.eventsOfInterest & NSEventMaskMouseMoved) blockingInput = true;
+    }
+    if (blockingInput) filters.clear();
+    return keyboard;
+}
+
+static bool refreshHIDTap(bool entering) {
+    const bool active = tap && CFMachPortIsValid(tap) && CGEventTapIsEnabled(tap);
+    if (tap && !active) {
+        // The timer can run before the queued timeout notification.
+        resetHIDKeys();
+        stopHIDTap();
+    }
+    if (!active && !entering && !AXIsProcessTrusted()) return false;
+    if (!active && !installHIDTap()) return false;
+    std::set<uint32_t> filters;
+    bool keyboard = inspectHIDTap(filters);
+    const bool added = std::any_of(filters.begin(), filters.end(),
+        [](uint32_t id) { return !keyboardFilters.count(id); });
+    // macOS can silently strip key events while keeping a flags-only tap.
+    if (active && (keyboard ? added : AXIsProcessTrusted())) {
+        if (!installHIDTap()) return false;
+        filters.clear();
+        keyboard = inspectHIDTap(filters);
+    }
+    keyboardFilters.swap(filters);
+    if (keyboard && !arrowTap) startArrowTap();
+    return keyboard;
+}
+
 static OSStatus onHotKey(EventHandlerCallRef, EventRef e, void *) {
     EventHotKeyID id{};
     if (!focused() || GetEventParameter(e, kEventParamDirectObject, typeEventHotKeyID,
@@ -160,6 +260,9 @@ static OSStatus onHotKey(EventHandlerCallRef, EventRef e, void *) {
 }
 
 static void stopCapture() {
+    [hidCheck invalidate];
+    hidCheck = nil;
+    keyboardFilters.clear();
     MacStopLeftModifiers();
     controlArrows.reset();
     if (arrowTap) {
@@ -174,13 +277,7 @@ static void stopCapture() {
         [NSNotificationCenter.defaultCenter removeObserver:resignObserver];
         resignObserver = nil;
     }
-    if (tap) {
-        CFMachPortInvalidate(tap);
-        CFRunLoopRemoveSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
-        CFRelease(source);
-        CFRelease(tap);
-        tap = nullptr;
-    }
+    stopHIDTap();
     if (symbolicMode) { PopSymbolicHotKeyMode(symbolicMode); symbolicMode = nullptr; }
     finish(inputSource);
     finish(switchApp);
@@ -202,31 +299,19 @@ extern "C" int MacSetRemoteShortcuts(Sender send, bool reserveSpace, bool rearm,
             addObserverForName:NSWindowDidResignKeyNotification object:window queue:nil
             usingBlock:^(NSNotification *) { stopCapture(); }];
         symbolicMode = PushSymbolicHotKeyMode(kHIHotKeyModeAllDisabled);
-        NSEventMask mask = NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged;
-        if ([NSUserDefaults.standardUserDefaults boolForKey:@"RustDeskForwardLeftModifiers"])
-            mask |= NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown |
-                    NSEventMaskSystemDefined;
-        localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask
+        localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:shortcutMask()
             handler:^NSEvent *(NSEvent *e) {
                 if (e.window && e.window != NSApp.keyWindow) return e;
                 CGEventRef cg = e.CGEvent;
                 return cg && consume(CGEventGetType(cg), cg) ? nil : e;
             }];
-        tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
-            mask, onTap, nullptr);
-        if (tap) {
-            source = CFMachPortCreateRunLoopSource(nullptr, tap, 0);
-            if (source) {
-                CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
-                CGEventTapEnable(tap, true);
-            } else {
-                CFMachPortInvalidate(tap);
-                CFRelease(tap);
-                tap = nullptr;
-            }
-        }
         startArrowTap();
+        hidCheck = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *) {
+            if (focused()) refreshHIDTap(false);
+        }];
+        [NSRunLoop.mainRunLoop addTimer:hidCheck forMode:NSRunLoopCommonModes];
     }
+    const bool hid = refreshHIDTap(true);
     if (tap || localMonitor) MacStartLeftModifiers(leftSender);
     if (reserveSpace && !spaceHandler) {
         const EventTypeSpec types[] = {{kEventClassKeyboard, kEventHotKeyPressed},
@@ -239,6 +324,6 @@ extern "C" int MacSetRemoteShortcuts(Sender send, bool reserveSpace, bool rearm,
         RemoveEventHandler(spaceHandler);
         spaceHandler = nullptr;
     }
-    return (tap ? 1 : 0) | (localMonitor ? 2 : 0) | (spaceHotKey ? 4 : 0) |
+    return (hid ? 1 : 0) | (localMonitor ? 2 : 0) | (spaceHotKey ? 4 : 0) |
            (AXIsProcessTrusted() ? 8 : 0);
 }
