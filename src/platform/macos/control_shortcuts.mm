@@ -130,6 +130,8 @@ static CGEventRef onTap(CGEventTapProxy, CGEventType type, CGEventRef event, voi
     }
     if (context == &arrowTap) {
         if (!event) return event;
+        if (type == (CGEventType)NSEventTypeSystemDefined)
+            return consume(type, event) ? nullptr : event;
         const auto code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
         if (!isArrow(code) && !MacSessionShortcut(code, CGEventGetFlags(event))) return event;
     }
@@ -139,8 +141,11 @@ static CGEventRef onTap(CGEventTapProxy, CGEventType type, CGEventRef event, voi
 // Drivers can post directly to the session, after the HID tap but before
 // AppKit. Intercept shortcuts before the input source 1 grab drops their flags.
 static void startArrowTap() {
+    CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"RustDeskForwardLeftModifiers"])
+        mask |= NSEventMaskSystemDefined;
     arrowTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
-        CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp), onTap, &arrowTap);
+        mask, onTap, &arrowTap);
     if (!arrowTap) return;
     auto runLoopSource = CFMachPortCreateRunLoopSource(nullptr, arrowTap, 0);
     if (runLoopSource) {

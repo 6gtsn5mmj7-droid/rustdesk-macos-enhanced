@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
+#import <IOKit/hidsystem/ev_keymap.h>
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -16,6 +17,7 @@ static constexpr uint8_t physicalCode = 16; // Select stock Map encoding on both
 static constexpr uint8_t globeCode = physicalCode | 32; // Also track keys held under Fn.
 enum class Globe { up, tapCandidate, held, forwarded };
 static Globe globe = Globe::up;
+static bool volumeF11;
 static CGEventTimestamp globeDownAt;
 static constexpr CGEventTimestamp globeTapInterval = 250 * NSEC_PER_MSEC;
 // macOS dispatches its configured standalone Globe action on this virtual key.
@@ -120,6 +122,7 @@ static void endGlobeChord(uint8_t mask) {
 
 extern "C" void MacResetLeftModifiers() {
     if (!sender) return;
+    volumeF11 = false;
     finishKeys(held);
     if (globe == Globe::forwarded) sender(kVK_Function, 0, physicalCode | held, false, true);
     globe = Globe::up;
@@ -156,6 +159,29 @@ extern "C" bool MacSessionShortcut(CGKeyCode code, CGEventFlags flags) {
     return code == kVK_F11 || nativeFn(code, flags) || (code <= kVK_Escape && keys.count(code));
 }
 
+// Karabiner replaces Globe with F20 before macOS interprets the top row.
+// With media keys enabled the F11 position can therefore arrive as volume
+// down. Only a held Globe carrier disambiguates it from normal volume use.
+static bool consumeVolumeF11(bool down, bool repeat, CGEventFlags flags) {
+    if (!down) {
+        bool consumed = volumeF11;
+        volumeF11 = false;
+        return consumed;
+    }
+    if (repeat) return volumeF11;
+    volumeF11 = false;
+    if (globe == Globe::up) return false;
+    const uint8_t mods = held | f11Modifiers(flags);
+    if (globe == Globe::tapCandidate) globe = Globe::held;
+    if (mods && mods != (control | option)) return false;
+    // A media key can outlive Fn or lose its release. Complete one F11 tap
+    // now and keep only ownership of the local repeats and release.
+    if (!sender(kVK_F11, 0, physicalCode | mods, true, false)) return false;
+    sender(kVK_F11, 0, physicalCode | held, false, true);
+    volumeF11 = true;
+    return true;
+}
+
 // A Session tap timeout must not drop the HID tap's Karabiner carriers.
 extern "C" void MacResetSessionShortcuts() {
     for (auto it = keys.begin(); it != keys.end();) {
@@ -170,6 +196,15 @@ extern "C" void MacResetSessionShortcuts() {
 
 extern "C" bool MacConsumeLeftKey(CGEventType type, CGEventRef event) {
     if (!sender) return false;
+    if (useCarriers && type == NX_SYSDEFINED) {
+        NSEvent *key = [NSEvent eventWithCGEvent:event];
+        if (key.subtype == NX_SUBTYPE_AUX_CONTROL_BUTTONS &&
+            ((key.data1 >> 16) & 0xffff) == NX_KEYTYPE_SOUND_DOWN) {
+            const int edge = (key.data1 >> 8) & 0xff;
+            if (edge == NX_KEYDOWN || edge == NX_KEYUP)
+                return consumeVolumeF11(edge == NX_KEYDOWN, key.data1 & 1, CGEventGetFlags(event));
+        }
+    }
     if (type != kCGEventKeyDown && type != kCGEventKeyUp) {
         if (type == kCGEventFlagsChanged && globe != Globe::up)
             endGlobeChord(held | realModifiers(CGEventGetFlags(event)));
