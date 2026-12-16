@@ -171,8 +171,8 @@ static NSEventMask shortcutMask() {
     return mask;
 }
 
-static bool installHIDTap() {
-    auto next = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+static bool installHIDTap(CGEventTapPlacement place) {
+    auto next = CGEventTapCreate(kCGHIDEventTap, place, kCGEventTapOptionDefault,
         shortcutMask(), onTap, nullptr);
     if (!next) return false;
     auto nextSource = CFMachPortCreateRunLoopSource(nullptr, next, 0);
@@ -189,34 +189,41 @@ static bool installHIDTap() {
     return true;
 }
 
-// A global hotkey tool can insert a new HID filter after the canvas took
-// focus. If it eats F11, neither the Session tap nor AppKit gets a second
-// chance. Compare registrations, not list order or application names.
-static bool inspectHIDTap(std::set<uint32_t> &filters) {
+struct HIDState {
+    bool keyboard = false, blockingInput = false;
+    std::set<uint32_t> filters;
+};
+
+// A new global hotkey filter can consume F11 before the Session tap and
+// AppKit. CGGetEventTapList does not guarantee filter execution order.
+static HIDState inspectHIDTap() {
     constexpr auto keys = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
     constexpr auto required = keys | CGEventMaskBit(kCGEventFlagsChanged);
     constexpr auto keyboardOnly = required | NSEventMaskSystemDefined;
     CGEventTapInformation list[128];
     uint32_t count = 0;
-    if (CGGetEventTapList(128, list, &count) != kCGErrorSuccess || count > 128)
-        return AXIsProcessTrusted();
-    bool keyboard = false, blockingInput = false;
+    HIDState state;
+    if (CGGetEventTapList(128, list, &count) != kCGErrorSuccess || count > 128) {
+        state.keyboard = AXIsProcessTrusted();
+        return state;
+    }
     const auto self = getpid();
     for (uint32_t i = 0; i < count; ++i) {
         const auto &t = list[i];
         if (t.tapPoint != kCGHIDEventTap || !t.enabled || t.options != kCGEventTapOptionDefault ||
             !(t.eventsOfInterest & keys)) continue;
         if (t.tappingProcess == self) {
-            keyboard |= (t.eventsOfInterest & required) == required;
+            state.keyboard |= (t.eventsOfInterest & required) == required;
         } else if (!(t.eventsOfInterest & ~keyboardOnly)) {
-            filters.insert(t.eventTapID);
+            state.filters.insert(t.eventTapID);
         }
-        // Do not re-prioritize hotkeys over input blockers such as the
-        // receiver's privacy mode, even if a hotkey tool starts meanwhile.
-        if (t.eventsOfInterest & NSEventMaskMouseMoved) blockingInput = true;
+        // The receiver's privacy filter blocks mouse motion and keys, but
+        // does not monitor flags changes. Keep it ahead during recovery.
+        if ((t.eventsOfInterest & (NSEventMaskMouseMoved | NSEventMaskFlagsChanged)) == NSEventMaskMouseMoved)
+            state.blockingInput = true;
     }
-    if (blockingInput) filters.clear();
-    return keyboard;
+    if (state.blockingInput) state.filters.clear();
+    return state;
 }
 
 static bool refreshHIDTap(bool entering) {
@@ -227,20 +234,20 @@ static bool refreshHIDTap(bool entering) {
         stopHIDTap();
     }
     if (!active && !entering && !AXIsProcessTrusted()) return false;
-    if (!active && !installHIDTap()) return false;
-    std::set<uint32_t> filters;
-    bool keyboard = inspectHIDTap(filters);
-    const bool added = std::any_of(filters.begin(), filters.end(),
+    auto state = inspectHIDTap();
+    const bool added = std::any_of(state.filters.begin(), state.filters.end(),
         [](uint32_t id) { return !keyboardFilters.count(id); });
     // macOS can silently strip key events while keeping a flags-only tap.
-    if (active && (keyboard ? added : AXIsProcessTrusted())) {
-        if (!installHIDTap()) return false;
-        filters.clear();
-        keyboard = inspectHIDTap(filters);
+    if (!active || (state.keyboard ? added : AXIsProcessTrusted())) {
+        if (!installHIDTap(state.blockingInput ? kCGTailAppendEventTap : kCGHeadInsertEventTap))
+            return false;
+        // Keep the pre-install set. A filter registered during installation
+        // must still count as new on the next check.
+        state.keyboard = inspectHIDTap().keyboard;
     }
-    keyboardFilters.swap(filters);
-    if (keyboard && !arrowTap) startArrowTap();
-    return keyboard;
+    keyboardFilters.swap(state.filters);
+    if (state.keyboard && !arrowTap) startArrowTap();
+    return state.keyboard;
 }
 
 static OSStatus onHotKey(EventHandlerCallRef, EventRef e, void *) {
