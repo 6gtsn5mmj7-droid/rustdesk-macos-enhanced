@@ -27,6 +27,12 @@ fn build_mac() {
     {
         let shortcuts = "src/platform/macos/control_shortcuts.mm";
         let left_modifiers = "src/platform/macos/left_modifiers.mm";
+        let toolbar = "src/platform/macos/fullscreen_toolbar.m";
+        cc::Build::new()
+            .flag("-fobjc-arc")
+            .file(toolbar)
+            .compile("mac_fullscreen_toolbar");
+        println!("cargo:rerun-if-changed={toolbar}");
         b.file(shortcuts).file(left_modifiers);
         println!("cargo:rerun-if-changed={}", left_modifiers);
         println!("cargo:rerun-if-changed={}", shortcuts);

@@ -181,6 +181,16 @@ class PlatformFFI {
         debugPrint('Failed to get documents directory: $e');
       }
       _ffiBind = RustdeskImpl(dylib);
+      if (Platform.isMacOS && appType == kAppTypeDesktopRemote) {
+        try {
+          dylib.lookupFunction<Void Function(), void Function()>(
+              'mac_register_fullscreen_toolbar')();
+          await const MethodChannel('rustdesk/macos/fullscreen-toolbar')
+              .invokeMethod<bool>('prepare');
+        } catch (e) {
+          debugPrint('macOS session toolbar unavailable: $e');
+        }
+      }
 
       if (isLinux) {
         if (isMain) {

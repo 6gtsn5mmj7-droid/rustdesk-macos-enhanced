@@ -112,6 +112,7 @@ class _RemotePageState extends State<RemotePage>
   final _macOSVideoRecovery = MacOSVideoRecovery();
   StreamSubscription<bool>? _macOSOverlaySubscription;
   bool _macOSInputSuppressed = false;
+  bool _macOSMenuTracking = false;
   final _macOSFullScreenFocusRecovery = MacOSFullScreenFocusRecovery();
   bool _macOSExplicitFocusRequestPending = false;
   StreamSubscription<DesktopTabState>? _tabStateSubscription;
@@ -428,7 +429,7 @@ class _RemotePageState extends State<RemotePage>
                 _remoteSurfaceMayTakeFocus)) &&
         !_macOSLocalFocusLost;
     final hasFocus = _rawKeyFocusNode.hasPrimaryFocus;
-    final shouldActivateInput = shouldFocus && hasFocus;
+    final shouldActivateInput = shouldFocus && hasFocus && !_macOSMenuTracking;
 
     if (shouldActivateInput != _macOSInputActive ||
         (shouldActivateInput && reassert)) {
@@ -805,6 +806,26 @@ class _RemotePageState extends State<RemotePage>
           setRemoteState: setState,
         );
 
+    Widget sessionToolbar(BuildContext context) {
+      final toolbar = remoteToolbar(context);
+      if (!isMacOS) return toolbar;
+      return Obx(() {
+        if (!stateGlobal.fullscreen.value) return toolbar;
+        if (!_isSelectedTab || !_ffi.ffiModel.pi.isSet.value) {
+          return const SizedBox.shrink();
+        }
+        return MacFullscreenToolbar(
+          toolbar: toolbar,
+          blocked: _blockableOverlayState.middleBlocked.value,
+          onTracking: (tracking) {
+            if (!mounted || _macOSMenuTracking == tracking) return;
+            _macOSMenuTracking = tracking;
+            _syncMacOSKeyboardGrab(allowInactiveLifecycle: !tracking);
+          },
+        );
+      });
+    }
+
     bodyWidget() {
       final body = Stack(
         children: [
@@ -871,9 +892,9 @@ class _RemotePageState extends State<RemotePage>
                   ? const Offstage()
                   : _ffi.ffiModel.pi.isSet.isTrue
                       ? Overlay(initialEntries: [
-                          OverlayEntry(builder: remoteToolbar)
+                          OverlayEntry(builder: sessionToolbar)
                         ])
-                      : remoteToolbar(context)),
+                      : sessionToolbar(context)),
               _ffi.ffiModel.pi.isSet.isFalse ? emptyOverlay() : Offstage(),
             ],
           ),

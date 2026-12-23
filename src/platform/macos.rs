@@ -53,6 +53,15 @@ use verified_dmg::{
     VerifiedDmg,
 };
 
+#[cfg(feature = "flutter")]
+#[no_mangle]
+pub extern "C" fn mac_register_fullscreen_toolbar() {
+    extern "C" {
+        fn RDRegisterFullscreenToolbar();
+    }
+    unsafe { RDRegisterFullscreenToolbar() }
+}
+
 // macOS boolean_t is defined as `int` in <mach/boolean.h>
 type BooleanT = hbb_common::libc::c_int;
 
