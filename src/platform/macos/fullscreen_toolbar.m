@@ -320,45 +320,48 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     return [self group:spec];
 }
 
-- (NSView *)controls {
-    if (!self.config || [self.config[@"hidden"] boolValue]) {
-        return [[NSView alloc] initWithFrame:NSMakeRect(0,0,1,36)];
-    }
-    NSArray *screens = self.config[@"screens"];
-    BOOL recording = [self.config[@"recording"] boolValue];
-    NSMutableArray *groups = [NSMutableArray array];
-    if (screens.count > 1) {
-        BOOL direct = [self.config[@"direct"] boolValue] &&
-            screens.count * 33 + 655 < NSWidth(self.window.frame);
-        [groups addObject:[self monitors:direct picker:NO]];
-    }
-    [groups addObject:[self group:@[@[@"mobile",@"iphone",@41],@[@"control",@"bolt",@41],
-        @[@"display",@"display",@41],@[@"keyboard",@"keyboard",@41]]]];
-    [groups addObject:[self group:@[@[@"chat",@"phone.bubble",@41],@[@"text",@"message",@41],
-        @[@"voice",@"phone.fill",@41],@[@"waiting",@"phone.arrow.up.right",@41],
-        @[@"record",recording ? @"stop.circle.fill" : @"record.circle",@41]]]];
-    [groups addObject:[self group:@[@[@"close",@"xmark",@37]]]];
-    NSView *host = [[NSView alloc] initWithFrame:NSZeroRect];
-    CGFloat x=0;
-    for (NSView *g in groups) {
-        if (NSWidth(g.frame)<=0) continue;
-        if (x>0) x+=7;
-        [g setFrameOrigin:NSMakePoint(x,0)];
-        [host addSubview:g];
-        x+=NSWidth(g.frame);
-    }
-    [host setFrameSize:NSMakeSize(x,36)];
-    [NSLayoutConstraint activateConstraints:@[[host.widthAnchor constraintEqualToConstant:x],
-                                            [host.heightAnchor constraintEqualToConstant:36]]];
-    return host;
-}
-
+// An AppKit fixed space separates native glass backgrounds. Insetting the
+// buttons inside a single item still draws one long outline across the gaps.
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
-    return @[@"rd.title", NSToolbarFlexibleSpaceItemIdentifier, @"rd.controls"];
+    NSMutableArray *ids = [@[@"rd.title", NSToolbarFlexibleSpaceItemIdentifier] mutableCopy];
+    if (!self.config || [self.config[@"hidden"] boolValue]) return ids;
+    if ([self.config[@"screens"] count] > 1) {
+        [ids addObjectsFromArray:@[@"rd.monitors", NSToolbarSpaceItemIdentifier]];
+    }
+    [ids addObjectsFromArray:@[@"rd.controls", NSToolbarSpaceItemIdentifier,
+                              @"rd.chat", NSToolbarSpaceItemIdentifier, @"rd.close"]];
+    return ids;
 }
 
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
-    return [self toolbarDefaultItemIdentifiers:toolbar];
+    return @[@"rd.title", NSToolbarFlexibleSpaceItemIdentifier, NSToolbarSpaceItemIdentifier,
+             @"rd.monitors", @"rd.controls", @"rd.chat", @"rd.close"];
+}
+
+- (NSView *)viewForGroup:(NSString *)key {
+    RDToolbarGroup *group;
+    if ([key isEqual:@"rd.monitors"]) {
+        BOOL direct = [self.config[@"direct"] boolValue] &&
+            [self.config[@"screens"] count] * 33 + 655 < NSWidth(self.window.frame);
+        group = [self monitors:direct picker:NO];
+    } else if ([key isEqual:@"rd.controls"]) {
+        group = [self group:@[@[@"mobile",@"iphone",@41],@[@"control",@"bolt",@41],
+            @[@"display",@"display",@41],@[@"keyboard",@"keyboard",@41]]];
+    } else if ([key isEqual:@"rd.chat"]) {
+        BOOL recording = [self.config[@"recording"] boolValue];
+        group = [self group:@[@[@"chat",@"phone.bubble",@41],@[@"text",@"message",@41],
+            @[@"voice",@"phone.fill",@41],@[@"waiting",@"phone.arrow.up.right",@41],
+            @[@"record",recording ? @"stop.circle.fill" : @"record.circle",@41]]];
+    } else if ([key isEqual:@"rd.close"]) {
+        group = [self group:@[@[@"close",@"xmark",@37]]];
+    } else {
+        return nil;
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [group.widthAnchor constraintEqualToConstant:NSWidth(group.frame)],
+        [group.heightAnchor constraintEqualToConstant:36],
+    ]];
+    return group;
 }
 
 - (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSString *)key
@@ -376,11 +379,10 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
         [label.widthAnchor constraintLessThanOrEqualToConstant:320].active = YES;
         item.view = label;
         item.visibilityPriority = NSToolbarItemVisibilityPriorityLow;
-    } else if ([key isEqual:@"rd.controls"]) {
-        item.view = [self controls];
-        item.visibilityPriority = NSToolbarItemVisibilityPriorityHigh;
     } else {
-        return nil;
+        item.view = [self viewForGroup:key];
+        if (!item.view) return nil;
+        item.visibilityPriority = NSToolbarItemVisibilityPriorityHigh;
     }
     return item;
 }
@@ -583,14 +585,29 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 }
 
 - (void)apply {
+    if (!self.toolbar) return;
     self.lastWidth = NSWidth(self.window.frame);
-    for (NSToolbarItem *item in self.toolbar.items) {
-        if ([item.itemIdentifier isEqual:@"rd.title"]) {
-            item.label = self.config[@"title"] ?: @"";
-            ((NSTextField *)item.view).stringValue = item.label;
-            item.view.toolTip = self.config[@"title"];
-        } else if ([item.itemIdentifier isEqual:@"rd.controls"]) {
-            item.view = [self controls];
+    NSArray *ids = [self toolbarDefaultItemIdentifiers:self.toolbar];
+    NSArray *current = [self.toolbar.items valueForKey:@"itemIdentifier"];
+    if (current.count < 2 || ![current.firstObject isEqual:@"rd.title"]) return;
+    NSToolbarItem *title = self.toolbar.items.firstObject;
+    title.label = self.config[@"title"] ?: @"";
+    ((NSTextField *)title.view).stringValue = title.label;
+    title.view.toolTip = self.config[@"title"];
+    if (![current isEqual:ids]) {
+        // Keep the detached toolbar and its title in place during a tab or
+        // display change. Only the right-hand items depend on the session.
+        while (self.toolbar.items.count > 2) {
+            [self.toolbar removeItemAtIndex:self.toolbar.items.count - 1];
+        }
+        for (NSUInteger i = 2; i < ids.count; ++i) {
+            [self.toolbar insertItemWithItemIdentifier:ids[i] atIndex:i];
+        }
+    } else {
+        for (NSToolbarItem *item in self.toolbar.items) {
+            if ([item.view isKindOfClass:RDToolbarGroup.class]) {
+                item.view = [self viewForGroup:item.itemIdentifier];
+            }
         }
     }
 }
