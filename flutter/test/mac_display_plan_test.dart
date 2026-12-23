@@ -426,6 +426,7 @@ void main() {
         'mac_display_status': 'dynamic',
         'mac_display_ids': '[9]',
         'mac_virtual_hdr': 'true',
+        'mac_physical_disconnected': owner.toString(),
       }, plan.encode(area), area, owner ? (_) {} : null);
       await tester.pumpWidget(MaterialApp(home: Scaffold(
         body: MacDisplayDialog(
@@ -434,6 +435,8 @@ void main() {
       )));
       expect(tester.widget<Switch>(find.byType(Switch).first).onChanged, isNull);
       expect(find.textContaining('原会话窗口'), findsOneWidget);
+      expect(find.textContaining(owner ? '连接时已断开物理屏' : '连接时未确认断屏'),
+          findsOneWidget);
     }
     session.clear();
   });

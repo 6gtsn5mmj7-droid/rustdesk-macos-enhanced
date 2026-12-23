@@ -480,7 +480,7 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
                   ),
                   if (active)
                     Text(
-                      '${session.ids.length} 块动态屏 · 物理屏${session.disconnected ? '已断开' : '保留'}',
+                      '${session.ids.length} 块动态屏 · 连接时${session.disconnected ? '已断开物理屏' : '未确认断屏'}',
                       style: hint,
                     ),
                 ],
