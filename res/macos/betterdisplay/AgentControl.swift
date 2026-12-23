@@ -114,6 +114,12 @@ enum AgentControl {
             throw error
         }
         if state == "stopped", hasJournal { return "recovering" }
+        if action == "--status", !hasJournal, state != "active", state != "recovering",
+           let installed = CFBundleCopyInfoDictionaryForURL(directory.appendingPathComponent("display-agent") as CFURL)
+                as? [String: Any], installed["CFBundleIdentifier"] as? String == label,
+           let old = installed["CFBundleVersion"] as? String, let previous = Int(old),
+           let latest = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+           let bundled = Int(latest), previous < bundled { return "upgrade" }
         if state == "stopped", receiverPID() == nil { return "waiting" }
         return state
     }

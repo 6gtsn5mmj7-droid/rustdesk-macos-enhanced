@@ -102,6 +102,8 @@ private struct SavedDisplay: Codable {
 
 private struct DynamicJournal: Codable {
     let original: [SavedDisplay]
+    var native: NativeOutputs?
+    // Agent 17 and earlier may have a pending BetterDisplay recovery.
     var reconnect: Physical?
     var reconnectGroup: [Physical]?
     var onlyPhysicalDevice = false
@@ -239,29 +241,29 @@ final class DynamicDisplays {
         return nil
     }
 
-    private func prepare(disconnect: Bool, until end: Double) throws -> (DynamicJournal, [Physical]) {
+    private func prepare(disconnect: Bool, until end: Double) throws -> DynamicJournal {
         while true {
-            let state: DynamicJournal
+            var state: DynamicJournal
             do { state = try DynamicJournal() }
             catch {
                 guard now() + 0.25 < end else { throw error }
                 usleep(250_000)
                 continue
             }
-            guard disconnect, FileManager.default.isExecutableFile(atPath: betterDisplay.path)
-            else { return (state, []) }
+            guard disconnect else { return state }
             do {
-                let ports = try physicalDisplays(until: end)
-                guard ports.allSatisfy({ port in
-                    guard let id = port.activeID else { return false }
-                    return state.original.contains { $0.id == id }
-                }) else { throw DisplayError("Physical screen list changed") }
-                return (state, ports)
+                let ports = try NativeOutputs.inventory()
+                guard !ports.isEmpty else { return state }
+                guard ports.allSatisfy({ port in state.original.contains { $0.uuid == port.uuid } })
+                else { throw DisplayError("Physical screen list changed") }
+                state.native = try NativeOutputs.capture(ports)
+                return state
             } catch {
                 if now() + 0.25 >= end {
-                    // Native desktops still work without a usable port manager.
-                    NSLog("BetterDisplay: keeping current outputs after %@", String(describing: error))
-                    return (state, [])
+                    // Keep native virtual desktops available when the cable or
+                    // hardware cannot be identified safely. Never claim privacy.
+                    NSLog("RustDesk: keeping physical outputs after %@", String(describing: error))
+                    return state
                 }
                 usleep(250_000)
             }
@@ -286,34 +288,15 @@ final class DynamicDisplays {
         guard !pending else { throw DisplayError("Dynamic recovery is pending") }
         let start = now()
         let end = start + (turnOff ? 12.5 : 8.5)
-        var (state, ports) = try prepare(disconnect: turnOff, until: start + 4.5)
-        if ports.count == 1 {
-            state.onlyPhysicalDevice = (try? bd(["get", "-type=Display", "-objectType=display",
-                                                 "-identifier=tagID"], until: end)) == String(ports[0].tag)
-        }
-        // Adding a virtual desktop first can make WindowServer load an SDR
-        // link mode for the mixed display set, before we even change primary.
-        // Only cross a headless interval for a single, recoverable HDR port
-        // when BetterDisplay already allows disconnecting the last display.
-        if state.onlyPhysicalDevice, state.original.count == 1, let port = ports.first,
-           let id = port.activeID, id == CGMainDisplayID(), PresetIdentity.online() == [id],
-           CGDisplayIsBuiltin(id) == 0, RDDisplayHDRState(id) == 1,
-           CFPreferencesCopyAppValue("displayAllowDisconnectAll" as CFString,
-                                     "pro.betterdisplay.BetterDisplay" as CFString) as? Bool == true {
-            state.reconnect = port
-            state.disconnectBeforeVirtual = true
-        }
+        let state = try prepare(disconnect: turnOff, until: start + 4.5)
         guard stillRequested() else { throw DisplayError("Display request ended") }
         try state.save(journal)
         original = state.original
-        if let port = state.reconnect {
-            guard stillRequested(), now() + 2 < end, let id = port.activeID,
-                  id == CGMainDisplayID(), PresetIdentity.online() == [id],
-                  isPhysicalOutput(id) == true, CGDisplayIsInMirrorSet(id) == 0
-            else { throw DisplayError("Physical desktop changed before disconnect") }
-            try Physical.switchGroup([port], on: false, until: end - 2)
-            guard stillRequested(), port.onlineID == nil, Physical.onlineHardware()?.isEmpty == true
-            else { throw DisplayError("Cannot confirm physical disconnect before virtual activation") }
+        // Even momentary coexistence can switch an HDR output to SDR. The
+        // launchd-managed agent can now recover directly from a headless state.
+        if let native = state.native {
+            try native.disconnect(until: end - 2, stillRequested: stillRequested)
+            guard stillRequested(), native.disconnected else { throw DisplayError("Physical output returned") }
         }
         for (index, mode) in request.screens.enumerated() {
             let screen = try NativeScreen(slot: index + 1)
@@ -322,35 +305,13 @@ final class DynamicDisplays {
         }
         try waitForModes(request, until: end)
         try arrange(request, until: end)
-        if state.disconnectBeforeVirtual == true {
-            guard stillRequested(), verified(request), CGMainDisplayID() == screens.first?.id
-            else { throw DisplayError("Virtual desktop unavailable after physical disconnect") }
-        } else if !ports.isEmpty {
-            guard ports.allSatisfy({ port in
-                guard let id = port.activeID else { return false }
-                return !ids.contains(id) && isPhysicalOutput(id) == true && CGDisplayIsInMirrorSet(id) == 0
-            }), CGMainDisplayID() == screens.first?.id, verified(request), stillRequested()
-            else { throw DisplayError("Cannot verify virtual primary and physical fallbacks") }
-            if ports.count == 1 { state.reconnect = ports[0] }
-            else { state.reconnectGroup = ports }
-            try state.save(journal)
-            guard stillRequested(), verified(request), CGMainDisplayID() == screens.first?.id
-            else { throw DisplayError("Display request or topology changed before disconnect") }
-            if ports.count == 1 {
-                try ports[0].setConnected(false, until: end, dynamic: true)
-            } else {
-                try Physical.switchGroup(ports, on: false, until: end)
-            }
-            try arrange(request, until: end)
+        if let native = state.native {
+            guard stillRequested(), verified(request), CGMainDisplayID() == screens.first?.id, native.disconnected
+            else { throw DisplayError("Cannot confirm the virtual desktop and offline physical outputs") }
         }
-        if !ports.isEmpty {
-            guard ports.allSatisfy({ $0.onlineID == nil }),
-                  Physical.onlineHardware(excluding: ids)?.isEmpty == true
-            else { throw DisplayError("Physical output still online or type unknown") }
-        }
-        disconnected = !ports.isEmpty
+        disconnected = state.native != nil
         NSLog("RustDesk: verified %d dynamic screens, HDR=%d, disconnected %d physical displays",
-              screens.count, request.hdr ? 1 : 0, ports.count)
+              screens.count, request.hdr ? 1 : 0, state.native?.count ?? 0)
         owner = controller
         current = request
     }
@@ -441,6 +402,18 @@ final class DynamicDisplays {
         let state = try JSONDecoder().decode(DynamicJournal.self, from: Data(contentsOf: journal))
         let old = ids
         let end = now() + 8.5
+        if let native = state.native {
+            guard try native.ownsSession(journal: journal) else { return }
+            // Release only screens created by this instance. On a launchd
+            // restart they are already gone. Never strand the original port
+            // waiting indefinitely for a delayed WindowServer notification.
+            if native.linksIntact {
+                screens.removeAll()
+                let deadline = now() + 1
+                while old.contains(where: { CGDisplayIsOnline($0) > 0 }) && now() < deadline { usleep(20_000) }
+            }
+            try native.restore(until: end)
+        }
         if let group = state.reconnectGroup {
             // A lost link must not strand other restored screens as secondaries.
             // Keep retrying the exact original UUIDs, never wake unrelated ports.
@@ -460,24 +433,26 @@ final class DynamicDisplays {
         let originals = state.original.compactMap { screen in
             screen.id.map { Placement(id: $0, x: screen.x, y: screen.y) }
         }
-        guard let first = originals.first?.id ?? (state.reconnect == nil ? replacementPrimary() : nil)
+        guard let first = originals.first?.id ?? state.native?.sleepingPrimary ??
+                (state.reconnect == nil && state.native == nil ? replacementPrimary() : nil)
         else { throw DisplayError("Waiting for the original displays to return") }
         guard makePrimary(first) else { throw DisplayError("Cannot restore original primary") }
         // A successful BetterDisplay reconnect and readback can consume nearly
         // the entire CLI budget. WindowServer removal is a separate operation.
         let removalEnd = now() + 2.5
-        if state.reconnectGroup?.allSatisfy({ $0.activeID != nil }) == false ||
+        if state.native?.restored == false || state.reconnectGroup?.allSatisfy({ $0.activeID != nil }) == false ||
             (state.reconnect != nil && state.reconnect?.activeID == nil) {
             throw DisplayError("Physical display changed before virtual display removal")
         }
         screens.removeAll()
         while old.contains(where: { CGDisplayIsOnline($0) > 0 }) && now() < removalEnd { usleep(40_000) }
-        guard !old.contains(where: { CGDisplayIsOnline($0) > 0 }), CGDisplayIsActive(first) > 0
+        guard !old.contains(where: { CGDisplayIsOnline($0) > 0 }),
+              CGDisplayIsActive(first) > 0 || state.native?.sleepingPrimary == first
         else { throw DisplayError("Waiting for virtual display removal") }
         if originals.count == state.original.count {
             try Placement.apply(originals, until: removalEnd)
         }
-        guard CGMainDisplayID() == first,
+        guard CGMainDisplayID() == first, state.native?.restored != false,
               state.reconnectGroup?.allSatisfy({ $0.activeID != nil }) != false,
               state.reconnect == nil || state.reconnect?.activeID != nil
         else { throw DisplayError("Physical primary changed during recovery") }

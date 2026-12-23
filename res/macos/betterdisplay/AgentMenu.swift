@@ -90,7 +90,7 @@ final class AgentMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         enable.isEnabled = settings != nil
         enable.toolTip = "开启后，已登录且有控制权限的增强版主控可直接申请动态屏。"
         disconnect.isEnabled = settings?.enabled == true
-        disconnect.toolTip = "预设屏就绪后断开所有在线物理屏。动态屏还需要主控请求断开。断开远控后恢复。"
+        disconnect.toolTip = "先断开可确认的物理屏，再启用虚拟屏。动态屏还需主控请求。结束时先撤虚拟屏，再接回原屏。"
         quit.isEnabled = !busy
     }
 

@@ -210,8 +210,12 @@ private let copyDisplayInfo: CopyDisplayInfo? = {
     return unsafeBitCast(fn, to: CopyDisplayInfo.self)
 }()
 
+func outputInfo(_ id: CGDirectDisplayID) -> [String: Any]? {
+    copyDisplayInfo?(id)?.takeRetainedValue() as? [String: Any]
+}
+
 func isPhysicalOutput(_ id: CGDirectDisplayID) -> Bool? {
-    guard let info = copyDisplayInfo?(id)?.takeRetainedValue() as? [String: Any],
+    guard let info = outputInfo(id),
           let virtual = info["kCGDisplayIsVirtualDevice"] as? NSNumber,
           let airPlay = info["kCGDisplayIsAirPlay"] as? NSNumber else { return nil }
     if virtual.boolValue || airPlay.boolValue { return false }
@@ -297,7 +301,7 @@ extension Physical {
 
 // BetterDisplay's definition UUID and the live Quartz UUID can differ. Read
 // the identity before hot-plug, when the CLI can still answer promptly.
-struct PresetIdentity: Codable {
+struct PresetIdentity: Codable, Equatable {
     let vendor: UInt32
     let model: UInt32
     let serial: UInt32
@@ -347,15 +351,12 @@ struct PresetIdentity: Codable {
         return id
     }
 
-    func isSolePrimary(_ id: CGDirectDisplayID) -> Bool {
-        Self.online() == [id] && CGMainDisplayID() == id && CGDisplayIsActive(id) > 0 &&
-            CGDisplayIsInMirrorSet(id) == 0 && matches(id)
-    }
 }
 
 struct Recovery: Codable {
     let virtualTag: Int
     let physical: [Physical] // The original physical primary (or configured fallback) comes first.
+    var native: NativeOutputs?
     var reconnect: Physical? // Absent in older journals and until a disconnect is about to be issued.
     var onlyPhysicalDevice: Bool?
     var preset: PresetIdentity?
@@ -497,9 +498,8 @@ final class Displays {
             do {
                 guard try bd(["get", "-type=VirtualScreen"] + virtual + ["-identifier=tagID"], until: end) == String(settings.virtualTag)
                 else { throw DisplayError("Configured virtual screen definition is unavailable") }
-                let screens = try physicalDisplays(until: end)
-                guard let managed = screens.first(where: { $0.activeID == CGMainDisplayID() }) ?? screens.first,
-                      try bd(["get"] + managed.selector + ["-connected"], until: end) == "on"
+                let screens = try NativeOutputs.inventory()
+                guard let managed = screens.first(where: { $0.activeID == CGMainDisplayID() }) ?? screens.first
                 else { throw DisplayError("No online physical display available for recovery") }
                 return (screens, managed)
             } catch {
@@ -513,17 +513,89 @@ final class Displays {
         }
     }
 
-    // Enhanced.8 allows 9 seconds including all CLI work. During a monitor
-    // rescan BetterDisplay may not answer a second query for several seconds.
-    // Only use this path for exactly one existing physical screen.
-    private func presetIdentity(_ settings: DisplayLayout, managed: Physical, until end: Double) -> PresetIdentity? {
-        guard let original = managed.activeID, CGMainDisplayID() == original,
-              PresetIdentity.online() == [original],
-              let rows = try? identifiers(["-type=VirtualScreen"] + select(settings.virtualTag, definition: true),
-                                          until: end),
-              rows.count == 1, let preset = PresetIdentity(rows[0], tag: settings.virtualTag),
-              !preset.matches(original) else { return nil }
-        return preset
+    private func presetIdentity(_ tag: Int, until end: Double) -> PresetIdentity? {
+        guard let rows = try? identifiers(["-type=VirtualScreen"] + select(tag, definition: true), until: end),
+              rows.count == 1 else { return nil }
+        return PresetIdentity(rows[0], tag: tag)
+    }
+
+    // Resolve the BetterDisplay definition before taking any hardware offline.
+    // Mark the preset as ours only when we are about to request its activation.
+    private func switchToPreset(_ settings: DisplayLayout, preset: PresetIdentity, native: NativeOutputs,
+                                recovery: inout Recovery, until end: Double,
+                                stillRequested: () -> Bool) throws -> CGDirectDisplayID {
+        guard let original = PresetIdentity.online(), !original.contains(where: preset.matches)
+        else { throw DisplayError("Preset already online or ambiguous") }
+        recovery.native = native
+        try save(recovery)
+        try native.disconnect(until: end - 2, stillRequested: stillRequested)
+        guard stillRequested(), now() < end, native.disconnected else { throw DisplayError("Preset request ended") }
+        recovery.preset = preset
+        try save(recovery)
+        let activation = PresetIdentity.connect(select(settings.virtualTag, definition: true), until: end)
+        defer { activation.wait() }
+        repeat {
+            guard stillRequested() else { throw DisplayError("Preset request ended during activation") }
+            if let displays = PresetIdentity.online() {
+                let matches = displays.filter(preset.matches)
+                if matches.count == 1, let id = matches.first, CGDisplayIsActive(id) > 0,
+                   CGDisplayIsInMirrorSet(id) == 0, isPhysicalOutput(id) == false,
+                   let mode = CGDisplayCopyDisplayMode(id), mode.width > 0, mode.height > 0 {
+                    if let resolution = settings.resolution, "\(mode.width)x\(mode.height)" != resolution {
+                        let target = select(settings.virtualTag)
+                        _ = try bd(["set"] + target + ["-resolution=\(resolution)"], until: end)
+                        guard try bd(["get"] + target + ["-resolution"], until: end) == resolution
+                        else { throw DisplayError("Preset resolution unavailable") }
+                    }
+                    guard makePrimary(id), CGMainDisplayID() == id, native.disconnected,
+                          preset.matches(id), CGDisplayIsActive(id) > 0, stillRequested()
+                    else { throw DisplayError("Cannot confirm paired preset as sole hardware replacement") }
+                    return id
+                }
+            }
+            usleep(40_000)
+        } while now() < end
+        throw DisplayError("Waiting for the paired preset")
+    }
+
+    private func restoreNative(_ saved: Recovery, native: NativeOutputs) throws {
+        guard try native.ownsSession(journal: journal) else { return }
+        let releaseFirst = native.linksIntact
+        if !releaseFirst { try native.restore(until: now() + 8.5) }
+        // A missing BetterDisplay or a refusal to remove the last display must
+        // never prevent the native on request. The journal retains preset cleanup.
+        if let preset = saved.preset, PresetIdentity.online()?.contains(where: preset.matches) == true {
+            let end = now() + 3
+            if presetIdentity(saved.virtualTag, until: end) == preset {
+                let virtual = select(saved.virtualTag, definition: true)
+                do { _ = try bd(["set", "-type=VirtualScreen"] + virtual + ["-connected=off"], until: end) }
+                catch { NSLog("RustDesk: checking paired preset release after %@", String(describing: error)) }
+                while now() < end, PresetIdentity.online()?.contains(where: preset.matches) == true { usleep(40_000) }
+            }
+        }
+        if releaseFirst { try native.restore(until: now() + 8.5) }
+        guard let first = saved.physical.first?.activeID ?? native.sleepingPrimary, makePrimary(first)
+        else { throw DisplayError("Cannot restore the physical primary") }
+        try Physical.restorePositions(saved.physical)
+        if CGDisplayIsActive(first) > 0 { movePointerIfNeeded(to: first, physical: saved.physical) }
+        if let preset = saved.preset {
+            guard PresetIdentity.online()?.contains(where: preset.matches) == false
+            else { throw DisplayError("Waiting for preset release") }
+            // A queued activation can outlive a CLI timeout. Only trust an
+            // off readback from the same definition or its confirmed deletion.
+            let end = now() + 3.5
+            if presetIdentity(saved.virtualTag, until: end) == preset {
+                let virtual = select(saved.virtualTag, definition: true)
+                guard try bd(["get"] + virtual + ["-connected"], until: end) == "off"
+                else { throw DisplayError("Waiting for the paired preset to retire") }
+            } else {
+                let all = try identifiers(["-type=VirtualScreen", "-objectType=virtualScreen"], until: end, allowEmpty: true)
+                guard !all.contains(where: { PresetIdentity($0, tag: saved.virtualTag) == preset })
+                else { throw DisplayError("Cannot confirm preset cleanup") }
+            }
+        }
+        guard native.restored, CGMainDisplayID() == first else { throw DisplayError("Physical desktop changed") }
+        try FileManager.default.removeItem(at: journal)
     }
 
     private func activatePreset(_ preset: PresetIdentity, managed: Physical, settings: DisplayLayout,
@@ -558,30 +630,11 @@ final class Displays {
             guard let mode = CGDisplayCopyDisplayMode(id),
                   "\(mode.width)x\(mode.height)" == resolution else { return nil }
         }
-        if settings.disconnectPhysical { recovery.reconnect = managed }
         recovery.preset = preset
         try save(recovery)
-        guard stillRequested(), managed.activeID == physical, preset.activeBeside(physical) == id
-        else { throw DisplayError("Preset request or topology changed") }
-        if !settings.disconnectPhysical {
-            // Avoid waiting for a second BetterDisplay scan to discover the
-            // display ID. Quartz already matched the exact preset above.
-            guard makePrimary(id) else { throw DisplayError("Cannot promote preset") }
-            return id
-        }
-
-        // The CLI can finish after WindowServer. A timeout does not cancel
-        // an unplug already in flight. Never repeat it or trust an exit code.
-        do {
-            _ = try bd(["set"] + managed.selector + ["-connected=off"], until: end - 0.25, commandLimit: 6.5)
-        } catch {
-            NSLog("BetterDisplay: checking actual preset topology after %@", String(describing: error))
-        }
-        repeat {
-            if managed.activeID == nil, preset.isSolePrimary(id) { return id }
-            usleep(40_000)
-        } while now() < end
-        throw DisplayError("Preset did not become the only active desktop")
+        guard stillRequested(), managed.activeID == physical, preset.activeBeside(physical) == id, makePrimary(id)
+        else { throw DisplayError("Cannot promote paired preset") }
+        return id
     }
 
     private func restorePreset(_ preset: PresetIdentity, physical: Physical, tag: Int, reconnectPort: Bool = true) throws {
@@ -648,22 +701,29 @@ final class Displays {
         pointerRestoredTo = nil
         var recovery = Recovery(virtualTag: settings.virtualTag,
                                 physical: [original] + screens.filter { $0.tag != original.tag })
-        recovery.onlyPhysicalDevice = (try? bd(["get", "-type=Display", "-objectType=display", "-identifier=tagID"],
-                                               until: end)) == String(managed.tag)
-        let preset = presetIdentity(settings, managed: managed, until: end)
+        let preset = presetIdentity(settings.virtualTag, until: end)
         // Only retire a preset that we connected. A failed read must never put
         // a desktop already in use by the local user into our recovery journal.
         guard try bd(["get"] + virtual + ["-connected"], until: end) == "off"
         else { throw DisplayError("Preset already connected or unavailable. Keeping the current desktop.") }
         guard stillRequested() else { throw DisplayError("Display request ended before activation") }
+        if settings.disconnectPhysical {
+            guard let preset else { throw DisplayError("Cannot identify the paired virtual screen") }
+            let native = try NativeOutputs.capture(recovery.physical)
+            let id = try switchToPreset(settings, preset: preset, native: native, recovery: &recovery,
+                                        until: end, stillRequested: stillRequested)
+            guard stillRequested(), native.disconnected, CGDisplayIsActive(id) > 0, CGMainDisplayID() == id
+            else { throw DisplayError("Preset changed before acknowledgment") }
+            current = (id, settings)
+            return id
+        }
         try save(recovery)
 
-        if let preset {
+        if let preset, let primary = managed.activeID, PresetIdentity.online() == [primary],
+           CGMainDisplayID() == primary, !preset.matches(primary) {
             if let id = try activatePreset(preset, managed: managed, settings: settings,
                                            recovery: &recovery, until: end, stillRequested: stillRequested) {
-                let confirmed = settings.disconnectPhysical
-                    ? preset.isSolePrimary(id) && managed.activeID == nil
-                    : managed.activeID.flatMap(preset.activeBeside) == id && CGMainDisplayID() == id
+                let confirmed = managed.activeID.flatMap(preset.activeBeside) == id && CGMainDisplayID() == id
                 guard confirmed, stillRequested()
                 else { throw DisplayError("Preset changed before acknowledgment") }
                 current = (id, settings)
@@ -696,21 +756,7 @@ final class Displays {
         guard CGMainDisplayID() == id, CGDisplayIsActive(id) > 0,
               let physicalID = managed.activeID, physicalID != id
         else { throw DisplayError("Cannot verify virtual primary and physical fallback") }
-        if settings.disconnectPhysical {
-            guard screens.allSatisfy({ $0.activeID != id }) else { throw DisplayError("Invalid preset identity") }
-            if screens.count > 1 { recovery.reconnectGroup = recovery.physical }
-            else { recovery.reconnect = managed }
-            try save(recovery)
-            guard stillRequested() else { throw DisplayError("Display request ended before disconnect") }
-            if screens.count > 1 {
-                try Physical.switchGroup(screens, on: false, until: end)
-            } else {
-                try managed.setConnected(false, until: end)
-            }
-            guard CGDisplayIsActive(id) > 0, CGMainDisplayID() == id,
-                  Physical.onlineHardware(excluding: [id])?.isEmpty == true
-            else { throw DisplayError("Not all physical displays disconnected with virtual primary active") }
-        }
+        guard stillRequested() else { throw DisplayError("Preset request ended") }
         current = (id, settings)
         return id
     }
@@ -720,6 +766,10 @@ final class Displays {
         current = nil
         guard pending else { return }
         let saved = try JSONDecoder().decode(Recovery.self, from: Data(contentsOf: journal))
+        if let native = saved.native {
+            try restoreNative(saved, native: native)
+            return
+        }
         if saved.reconnect == nil, saved.reconnectGroup == nil,
            let preset = saved.preset, let kept = saved.physical.first, kept.activeID != nil {
             try restorePreset(preset, physical: kept, tag: saved.virtualTag, reconnectPort: false)

@@ -360,6 +360,8 @@ void main() {
     await choose('预设虚拟显示器');
     await choose('动态虚拟显示器');
     expect(find.textContaining('Agent.'), findsNothing);
+    expect(find.textContaining('先断开物理屏，再创建动态屏'), findsOneWidget);
+    expect(find.textContaining('无需 BetterDisplay'), findsOneWidget);
     expect(find.text('下次连接时生效。'), findsOneWidget);
     final follow = find.text('跟随远程窗口尺寸');
     final hint = find.text('开启窗口跟随后，连接时会按实际画面调整。');

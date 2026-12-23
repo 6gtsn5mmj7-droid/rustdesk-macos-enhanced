@@ -1572,7 +1572,7 @@ class FfiModel with ChangeNotifier {
             final plan = MacDisplayPlan.decode(saved);
             final warnings = [
               if (macDisplays.hdrUnavailable && plan?.hdr == true) '虚拟屏 HDR 未启用，已使用 SDR。',
-              if (!macDisplays.disconnected && plan?.disconnect == true) '远端物理屏仍连接，请检查显示助手和 BetterDisplay。',
+              if (!macDisplays.disconnected && plan?.disconnect == true) '未确认远端物理屏已断开。请检查显示助手的断屏许可和显示器连接。',
             ];
             if (warnings.isNotEmpty) showToast(warnings.join('\n'));
           }

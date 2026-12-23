@@ -90,7 +90,7 @@ class MacDisplayAgentControls extends StatelessWidget {
   static const messages = {
     '': '正在检查显示助手…',
     'missing': '仅被控 Mac 需要安装。助手随 RustDesk 后台服务启停。默认允许有控制权限的主控申请虚拟屏并断开所有物理屏，可在助手菜单中关闭。',
-    'upgrade': '更新后助手随 RustDesk 后台服务启停。保留已有配对和开关。',
+    'upgrade': '更新显示助手以使用原生断屏和恢复。保留已有配对和开关，只有预设虚拟屏需要 BetterDisplay。',
     'waiting': '已安装，正在等待后台服务。请将 RustDesk 放入“应用程序”，在首页安装并启动后台服务。仅打开窗口不会启动助手。',
     'running': '正在运行。退出助手会保留远控服务，下次启动服务时助手会自动运行。',
     'disabled': '正在运行，显示联动已关闭。可在菜单栏的显示助手中开启。',

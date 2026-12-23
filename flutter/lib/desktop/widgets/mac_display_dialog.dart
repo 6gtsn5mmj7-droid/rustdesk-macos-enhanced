@@ -431,7 +431,7 @@ class _MacDisplayDialogState extends State<MacDisplayDialog> {
         plan.disconnect,
         (v) => setState(() => plan.disconnect = v),
       ),
-      Text('虚拟屏就绪后断开远端所有在线物理屏。需要远端助手允许及 BetterDisplay 支持。', style: hint),
+      Text('远端允许时先断开物理屏，再创建动态屏。新版显示助手无需 BetterDisplay，无法确认设备时保留原屏。', style: hint),
       if (!plan.withinBudget(area))
         Text(
           '总像素超过 3200 万，请减小尺寸、减少屏幕或关闭部分 Retina。',
