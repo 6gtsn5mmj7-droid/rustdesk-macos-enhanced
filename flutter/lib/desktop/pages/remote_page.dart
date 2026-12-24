@@ -2,6 +2,7 @@ import 'dart:async';
 
 import '../widgets/privacy_mode_notice.dart';
 import '../widgets/mac_display_wait.dart';
+import '../widgets/mac_resize_layer.dart';
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
@@ -28,6 +29,7 @@ import '../widgets/remote_toolbar.dart';
 import '../widgets/kb_layout_type_chooser.dart';
 import '../widgets/tabbar_widget.dart';
 import 'macos_full_screen_focus_recovery.dart';
+import 'macos_desktop_snapshot.dart';
 import 'macos_video_region.dart';
 
 import 'package:flutter_hbb/native/custom_cursor.dart'
@@ -117,6 +119,7 @@ class _RemotePageState extends State<RemotePage>
   bool _macOSMenuTracking = false;
   bool _macOSPointerOutside = false;
   StreamSubscription<Offset?>? _macOSPointerSubscription;
+  final _macResizeLayer = GlobalKey();
   StreamSubscription<bool>? _macOSRelativeSubscription;
   final _macOSFullScreenFocusRecovery = MacOSFullScreenFocusRecovery();
   bool _macOSExplicitFocusRequestPending = false;
@@ -176,6 +179,8 @@ class _RemotePageState extends State<RemotePage>
       _ffi.ffiModel.addListener(_onMacOSControlChanged);
       _ffi.imageModel.addListener(_paintVisibleMacOSFrame);
       _macOSPointerSubscription = MacWindowPointer.listen(_onMacOSPointer);
+      MacDesktopSnapshot.register();
+      MacDesktopSnapshot.moving.addListener(_onMacPresentation);
       _macOSRelativeSubscription =
           _ffi.inputModel.relativeMouseMode.listen((locked) {
         if (!mounted || !_isSelectedTab) return;
@@ -398,6 +403,7 @@ class _RemotePageState extends State<RemotePage>
 
   void _onMacOSTabStateChanged(DesktopTabState _) {
     if (!_isSelectedTab) {
+      _ffi.ffiModel.macResize.clear();
       _macOSFullScreenFocusRecovery.cancel();
       _cursorOverImage.value = false;
       _syncMacOSKeyboardGrab();
@@ -411,6 +417,17 @@ class _RemotePageState extends State<RemotePage>
         _queueMacOSKeyboardAfterFullScreen(allowHiddenLifecycle: true);
       }
     });
+  }
+
+  void _onMacPresentation() {
+    if (!mounted || !_isSelectedTab) return;
+    if (MacDesktopSnapshot.moving.value) {
+      _ffi.ffiModel.previewMacResize();
+    } else {
+      _ffi.ffiModel.macResize.windowSettled();
+    }
+    // AppKit may complete a Space change without another video frame.
+    WidgetsBinding.instance.scheduleForcedFrame();
   }
 
   void _releaseMacOSRemoteInput() {
@@ -802,6 +819,8 @@ class _RemotePageState extends State<RemotePage>
       }
       _macOSOverlaySubscription?.cancel();
       _macOSPointerSubscription?.cancel();
+      MacDesktopSnapshot.moving.removeListener(_onMacPresentation);
+      _ffi.ffiModel.macResize.clear();
       _ffi.dialogManager.onLoginWait = null;
       _macOSRelativeSubscription?.cancel();
       _ffi.ffiModel.removeListener(_onMacOSControlChanged);
@@ -950,19 +969,7 @@ class _RemotePageState extends State<RemotePage>
                       }
                     }(),
               if (isMacOS)
-                Positioned.fill(
-                  child: ValueListenableBuilder<Size?>(
-                    valueListenable: _ffi.ffiModel.macResize.visible,
-                    builder: (context, size, _) => MacWaitFade(
-                      child: size == null
-                        ? null
-                        : MacDisplayWait.resizing(
-                            size: size,
-                            status: translate('Adjusting display size'),
-                          ),
-                    ),
-                  ),
-                ),
+                Positioned.fill(child: _macResizePreview()),
               if (isMacOS)
                 Obx(() {
                   final notice = _ffi.ffiModel.privacyNotice.value;
@@ -1027,10 +1034,9 @@ class _RemotePageState extends State<RemotePage>
       }),
     );
     if (!isMacOS) return desktop;
-    // Both the dialog overlay and video subtree are replaced at first image.
-    // Keep the wait layer above their common ancestor throughout the reveal.
     final waitLayer = MacConnectionLayer(
       progress: _ffi.dialogManager.macConnection,
+      moving: MacDesktopSnapshot.moving,
       localize: translate,
       onCancel: () => closeConnection(id: widget.id),
     );
@@ -1041,6 +1047,22 @@ class _RemotePageState extends State<RemotePage>
       else
         Obx(() => _isSelectedTab ? waitLayer : const SizedBox.shrink()),
     ]);
+  }
+
+  Widget _macResizePreview() {
+    // Keep the still above the player and below local dialogs and controls.
+    return Obx(() {
+      if (!_isSelectedTab) return const SizedBox.shrink();
+      final index = CurrentDisplayState.find(widget.id).value;
+      final screen = _ffi.ffiModel.pi.tryGetDisplayIfNotAllDisplay(display: index);
+      return MacResizeLayer(
+        key: _macResizeLayer,
+        selection: screen?.macDisplayId ?? index,
+        target: _ffi.ffiModel.macResize.visible,
+        capture: () => MacDesktopSnapshot.capture(_ffi),
+        label: translate('Adjusting display size'),
+      );
+    });
   }
 
   @override
@@ -1566,11 +1588,18 @@ class _ImagePaintState extends State<ImagePaint> {
                     },
                     hitTestBehavior: PlatformViewHitTestBehavior.transparent,
                   )
-                : Obx(() => Texture(
+                : Obx(() {
+                    final texture = Texture(
                       textureId: textureId.value,
                       filterQuality:
                           isViewOriginal ? FilterQuality.none : FilterQuality.low,
-                    )),
+                    );
+                    return isMacOS
+                        ? RepaintBoundary(
+                            key: MacDesktopSnapshot.textureKey(textureId),
+                            child: texture)
+                        : texture;
+                  }),
             displays[i],
           ),
         ));

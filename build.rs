@@ -46,7 +46,7 @@ fn build_mac() {
             .file(format!("{dir}/player.m"))
             .compile("mac_hdr");
         println!("cargo:rerun-if-changed={dir}");
-        for framework in ["CoreMedia", "CoreVideo", "VideoToolbox", "Metal", "QuartzCore"] {
+        for framework in ["CoreMedia", "CoreVideo", "CoreImage", "VideoToolbox", "Metal", "QuartzCore"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");

@@ -268,6 +268,17 @@ class MacDisplaySession {
   bool get active => status == 'dynamic' && ids.isNotEmpty;
   bool get canUpdate => active && _send != null;
 
+  MacScreenChoice? windowFollower(int? id) {
+    final plan = _plan;
+    final slot = id == null ? -1 : ids.indexOf(id);
+    if (!canUpdate || plan == null || !plan.followWindow ||
+        slot < 0 || slot >= plan.screens.length) {
+      return null;
+    }
+    final screen = plan.screens[slot];
+    return screen.size == null ? screen : null;
+  }
+
   bool owns(int? id) => active && ids.contains(id);
   bool lostAll(Iterable<int?> current) => active && !current.any(owns);
 
@@ -369,7 +380,7 @@ class MacDisplaySession {
     return true;
   }
 
-  void resize(Size canvas) {
+  void resize(Size canvas, {VoidCallback? onUnchanged}) {
     if (!canUpdate ||
         _canvas == canvas ||
         !canvas.isFinite ||
@@ -384,17 +395,20 @@ class MacDisplaySession {
       final screen = canvas.width % 2 == 0 && canvas.height % 2 == 0
           ? null
           : platformFFI.macFullscreenSize();
-      _submit(screen == null ? canvas : macDisplayArea(screen, canvas));
+      if (!_submit(screen == null ? canvas : macDisplayArea(screen, canvas))) {
+        onUnchanged?.call();
+      }
     });
   }
 
-  void _submit(Size area) {
+  bool _submit(Size area) {
     final plan = _plan;
-    if (plan == null || !plan.withinBudget(area)) return;
+    if (plan == null || !plan.withinBudget(area)) return false;
     final value = jsonEncode(plan.request(area));
-    if (_lastRequest == value) return;
+    if (_lastRequest == value) return false;
     _lastRequest = value;
     _send?.call(value);
+    return true;
   }
 
   void retryOnNextChange() {

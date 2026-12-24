@@ -188,6 +188,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
     expect(find.text('Using current display'), findsOneWidget);
     expect(await gFFI.imageModel.decodeAndUpdate(0, Uint8List(4)), isFalse);
+    expect(await gFFI.imageModel.decodeAndUpdate(0, Uint8List(256)), isFalse);
     await gFFI.onEvent2UIRgba(display: 1);
     expect(dialogs.macConnection.visible, isTrue);
     final ok = await tester

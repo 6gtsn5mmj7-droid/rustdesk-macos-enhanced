@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/desktop/widgets/mac_resize_layer.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/desktop/widgets/mac_display_wait.dart';
 import 'package:flutter_hbb/models/mac_display_transition.dart';
@@ -8,7 +9,9 @@ void main() {
   const current = Size(1440, 900);
   const target = Size(1728, 1084);
 
-  test('an early HDR frame requests one refresh when metadata catches up', () {
+  testWidgets(
+      'an early HDR frame requests one refresh when metadata catches up',
+      (tester) async {
     final change = MacDisplayTransition();
     change.start(3, target, current);
     expect(change.needsRefresh(3, target), isFalse);
@@ -18,27 +21,35 @@ void main() {
     expect(change.needsRefresh(3, target), isTrue);
     expect(change.needsRefresh(3, target), isFalse);
     change.frame(3, target);
+    await tester.pump(const Duration(milliseconds: 190));
     expect(change.pending, isFalse);
   });
 
-  testWidgets('waits for the right screen and logical size without flashing',
+  testWidgets(
+      'one cover spans window changes, request debounce and decoder reset',
       (tester) async {
     final change = MacDisplayTransition();
-    change.start(3, target, current);
-    await tester.pump(const Duration(milliseconds: 100));
-    expect(change.visible.value, isNull);
-    change.frame(3, target);
-    await tester.pump(const Duration(milliseconds: 200));
-    expect(change.visible.value, isNull);
-    change.start(3, target, current);
-    await tester.pump(const Duration(milliseconds: 200));
+    final shown = <Size?>[];
+    change.visible.addListener(() => shown.add(change.visible.value));
+    change.preview(3);
+    expect(change.visible.value, Size.zero);
+    change.preview(3, target);
+    change.windowSettled();
+    await tester.pump(const Duration(milliseconds: 740));
     expect(change.visible.value, target);
+    change.frame(3, target); // no request has been sent yet
+    change.start(3, target, current);
     change.frame(4, target);
     change.frame(3, current);
     change.selectionChanged([4, 3]);
+    await tester.pump(const Duration(milliseconds: 300));
     expect(change.visible.value, target);
     change.frame(3, target);
-    expect(change.visible.value, isNull);
+    await tester.pump(const Duration(milliseconds: 130));
+    change.frame(3, target);
+    expect(change.visible.value, target);
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(shown, [Size.zero, target, null]);
     expect(change.pending, isFalse);
   });
 
@@ -109,8 +120,10 @@ void main() {
           currentStep: 0,
           onCancel: () {},
         ),
-        const MacDisplayWait.resizing(
-            size: target, status: 'Adjusting display size'),
+        MacResizeLayer(
+            target: ValueNotifier<Size?>(target),
+            capture: () async => null,
+            label: 'Adjusting display size'),
       ]) {
         await tester.pumpWidget(MaterialApp(
           theme: theme,
@@ -124,8 +137,12 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.binding.transientCallbackCount, 0);
         expect(tester.takeException(), isNull);
-        expect(find.text(pane.status), findsOneWidget);
-        if (pane.resolution != null) {
+        expect(
+            find.text(pane is MacResizeLayer
+                ? 'Adjusting display size'
+                : 'Connecting'),
+            findsOneWidget);
+        if (pane is MacResizeLayer) {
           expect(find.text('1728 × 1084'), findsOneWidget);
         }
       }

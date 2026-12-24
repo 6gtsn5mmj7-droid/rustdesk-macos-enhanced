@@ -139,6 +139,15 @@ class FfiModel with ChangeNotifier {
         (display.height / display.scale).roundToDouble(),
       );
 
+  void _wrongMacFrameSize(int index) {
+    final screen = _pi.tryGetDisplayIfNotAllDisplay(display: index);
+    if (screen == null || !macResize.pending) return;
+    macResize.frame(screen.macDisplayId, Size.zero);
+    if (macResize.needsRefresh(screen.macDisplayId, _logicalSize(screen))) {
+      bind.sessionRefresh(sessionId: sessionId, display: index);
+    }
+  }
+
   void beginMacResize(int index, int width, int height) {
     if (!_macRemoteDesktop || waitForFirstImage.value) return;
     final display = _pi.tryGetDisplayIfNotAllDisplay(display: index);
@@ -146,6 +155,23 @@ class FfiModel with ChangeNotifier {
     if (display == null || id == null) return;
     macResize.start(id, Size(width.toDouble(), height.toDouble()),
         _logicalSize(display));
+  }
+
+  void previewMacResize([Size? canvas]) {
+    if (!_macRemoteDesktop || !keyboard || viewOnly || waitForFirstImage.value ||
+        parent.target?.closed != false || parent.target!.dialogManager.hasDialogs) {
+      return;
+    }
+    for (final display in _pi.getCurDisplays()) {
+      final id = display.macDisplayId;
+      final choice = macDisplays.windowFollower(id);
+      if (choice == null || id == null) continue;
+      final size = canvas == null ? null : choice.logical(canvas);
+      if (size != _logicalSize(display)) {
+        macResize.preview(id, size);
+        return;
+      }
+    }
   }
 
   // Use the actual outgoing logical dimensions, including scaling and
@@ -481,6 +507,14 @@ class FfiModel with ChangeNotifier {
               display < _pi.displays.length &&
               (_pi.currentDisplay == display ||
                   _pi.currentDisplay == kAllDisplayValue)) {
+            if (macResize.pending) {
+              final decoded = await MacDisplayTransition.hdrFrameSize(token);
+              if (ffi.closed || ffi.imageModel.macHDR(display) != token) return;
+              if (decoded != null && decoded != _pi.getDisplayRect(display)?.size) {
+                _wrongMacFrameSize(display);
+                return;
+              }
+            }
             await ffi.onEvent2UIRgba(display: display);
           }
         }
@@ -2355,7 +2389,8 @@ class ImageModel with ChangeNotifier {
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
     final macDesktop = isMacOS && parent.target?.connType == ConnType.defaultConn;
     if (macDesktop && (rect == null || rect.isEmpty ||
-        rgba.lengthInBytes < rect.width * rect.height * 4)) {
+        rgba.lengthInBytes != rect.width * rect.height * 4)) {
+      parent.target?.ffiModel._wrongMacFrameSize(display);
       return false;
     }
     final screen = macDesktop

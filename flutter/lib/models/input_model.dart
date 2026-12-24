@@ -1536,8 +1536,17 @@ class InputModel {
 
   /// Update the image widget size for center calculation.
   void updateImageWidgetSize(Size size) {
+    final previous = _relativeMouse.imageWidgetSize;
     _relativeMouse.updateImageWidgetSize(size);
-    if (isMacOS) parent.target?.ffiModel.macDisplays.resize(size);
+    if (isMacOS) {
+      final model = parent.target?.ffiModel;
+      if (model == null || !model.macDisplays.canUpdate) return;
+      if (previous != null && previous != size &&
+          size.isFinite && size.width >= 320 && size.height >= 200) {
+        model.previewMacResize(size);
+      }
+      model.macDisplays.resize(size, onUnchanged: model.macResize.cancelPreview);
+    }
   }
 
   void toggleRelativeMouseMode() {

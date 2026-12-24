@@ -1,10 +1,12 @@
 #import <AppKit/AppKit.h>
+#import <CoreImage/CoreImage.h>
 #import <QuartzCore/QuartzCore.h>
 #import "common.h"
 
 // The service and command-line tools also link this library, without Flutter.
 // Resolve only public FlutterMacOS registrar and codec methods at runtime.
 @protocol RDFlutterRegistry
++ (id)typedDataWithBytes:(NSData *)data;
 - (id)registrarForPlugin:(NSString *)plugin;
 - (void)registerViewFactory:(NSObject *)factory withId:(NSString *)name;
 + (instancetype)sharedInstance;
@@ -235,6 +237,62 @@ static NSMapTable<NSString *, id> *players;
 @end
 
 @implementation RDHDRViewFactory
++ (NSArray *)frameSizeForToken:(NSString *)token {
+    // The view itself may still be getting recreated at the time of a keyframe.
+    RDHDRPlayer *player = [players objectForKey:token];
+    id frame;
+    @synchronized(player) { frame = player.latest; }
+    if (!frame) return nil;
+    CVPixelBufferRef buffer = (__bridge CVPixelBufferRef)frame;
+    return @[@(CVPixelBufferGetWidth(buffer)), @(CVPixelBufferGetHeight(buffer))];
+}
+
+// Flutter cannot read the Metal surface of an AppKitView. Pin just the last
+// decoded frame of this window and render a bounded SDR still off the UI
+// thread. Do not capture the screen, the system toolbar or any other window.
++ (void)snapshotForToken:(NSString *)token window:(NSWindow *)window reply:(void (^)(id))reply {
+    RDHDRPlayer *player = [players objectForKey:token];
+    id frame = nil;
+    for (RDHDRView *view in player.views) {
+        if (view.window == window && !view.hiddenOrHasHiddenAncestor) {
+            @synchronized(player) { frame = player.latest; }
+            break;
+        }
+    }
+    if (!frame) { reply(nil); return; }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            CVPixelBufferRef buffer = (__bridge CVPixelBufferRef)frame;
+            const size_t w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer);
+            const double scale = MIN(1.0, 2048.0 / MAX(w,h));
+            const size_t width = MAX(1, lrint(w * scale)), height = MAX(1, lrint(h * scale));
+            NSMutableData *pixels = [NSMutableData dataWithLength:width * height * 4];
+            CIImage *image = [CIImage imageWithCVPixelBuffer:buffer
+                options:@{kCIImageToneMapHDRtoSDR: @YES}];
+            static CIContext *context;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates: @NO}];
+            });
+            if (image && context && pixels) {
+                CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                image = [image imageByApplyingTransform:CGAffineTransformMakeScale(
+                    (CGFloat)width / w, (CGFloat)height / h)];
+                [context render:image toBitmap:pixels.mutableBytes rowBytes:width * 4
+                    bounds:CGRectMake(0,0,width,height) format:kCIFormatBGRA8 colorSpace:space];
+                CGColorSpaceRelease(space);
+            } else {
+                pixels = nil;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                id bytes = pixels ? [(Class<RDFlutterRegistry>)NSClassFromString(@"FlutterStandardTypedData")
+                    typedDataWithBytes:pixels] : nil;
+                reply(bytes ? @[@(width), @(height), bytes] : nil);
+            });
+        }
+    });
+}
+
 - (id)createArgsCodec {
     return [(Class<RDFlutterRegistry>)NSClassFromString(@"FlutterStringCodec") sharedInstance];
 }

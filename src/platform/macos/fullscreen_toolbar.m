@@ -15,6 +15,12 @@ typedef void (^RDReply)(id value);
 - (id)arguments;
 @end
 
+// Optional: the HDR player is linked only in hardware-codec builds.
+@protocol RDFrameSnapshot <NSObject>
++ (void)snapshotForToken:(NSString *)token window:(NSWindow *)window reply:(RDReply)reply;
++ (NSArray *)frameSizeForToken:(NSString *)token;
+@end
+
 static NSImage *RDSymbol(NSString *name, CGFloat points) {
     if (@available(macOS 11.0, *)) {
         if (!name.length) return nil;
@@ -235,6 +241,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 @property(nonatomic,weak) id<NSWindowDelegate> windowDelegate;
 @property(nonatomic,strong) id<RDToolbarChannel> channel;
 @property(nonatomic,strong) id<RDToolbarChannel> pointerChannel;
+@property(nonatomic,strong) id<RDToolbarChannel> transitionChannel;
 @property(nonatomic,strong) NSTrackingArea *pointerArea;
 @property(nonatomic) BOOL pointerOutside;
 @property(nonatomic,strong) NSDictionary *config;
@@ -318,6 +325,40 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     [self.window.contentView addTrackingArea:self.pointerArea];
 }
 
+- (void)trackPresentation {
+    if (self.transitionChannel) return;
+    id<RDToolbarChannel> controller = (id)self.window.contentViewController;
+    self.transitionChannel = [(Class<RDToolbarChannel>)NSClassFromString(@"FlutterMethodChannel")
+        methodChannelWithName:@"rustdesk/macos/desktop-transition"
+        binaryMessenger:[(id<RDToolbarChannel>)controller.engine binaryMessenger]];
+    __weak RDFullscreenToolbar *weakSelf = self;
+    [self.transitionChannel setMethodCallHandler:^(id<RDToolbarChannel> call, RDReply reply) {
+        NSWindow *window = weakSelf.window;
+        Class<RDFrameSnapshot> factory = (Class<RDFrameSnapshot>)NSClassFromString(@"RDHDRViewFactory");
+        if (window && [call.method isEqual:@"snapshot"] && [call.arguments isKindOfClass:NSString.class]
+            && [factory respondsToSelector:@selector(snapshotForToken:window:reply:)]) {
+            [factory snapshotForToken:call.arguments window:window reply:reply];
+        } else if (window && [call.method isEqual:@"frameSize"] &&
+                   [call.arguments isKindOfClass:NSString.class] &&
+                   [factory respondsToSelector:@selector(frameSizeForToken:)]) {
+            reply([factory frameSizeForToken:call.arguments]);
+        } else {
+            reply(nil);
+        }
+    }];
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    for (NSString *name in @[NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification,
+                             NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification]) {
+        [center addObserver:self selector:@selector(presentationChanged:) name:name object:self.window];
+    }
+}
+
+- (void)presentationChanged:(NSNotification *)note {
+    BOOL moving = [note.name isEqual:NSWindowWillEnterFullScreenNotification] ||
+                  [note.name isEqual:NSWindowWillExitFullScreenNotification];
+    [self.transitionChannel invokeMethod:@"fullscreen" arguments:@(moving)];
+}
+
 // AppKit chooses fullscreen presentation before windowDidEnterFullScreen:.
 // Keep desktop_multi_window in charge of the normal window delegate calls.
 - (BOOL)respondsToSelector:(SEL)sel {
@@ -341,9 +382,17 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 }
 
 - (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
+    [self.transitionChannel invokeMethod:@"fullscreen" arguments:@NO];
     [self detach];
     if ([self.windowDelegate respondsToSelector:_cmd]) {
         [self.windowDelegate windowDidFailToEnterFullScreen:window];
+    }
+}
+
+- (void)windowDidFailToExitFullScreen:(NSWindow *)window {
+    [self.transitionChannel invokeMethod:@"fullscreen" arguments:@NO];
+    if ([self.windowDelegate respondsToSelector:_cmd]) {
+        [self.windowDelegate windowDidFailToExitFullScreen:window];
     }
 }
 
@@ -733,6 +782,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     if (!self.window) { reply(@NO); return; }
     NSDictionary *data = call.arguments;
     if ([call.method isEqual:@"prepare"]) {
+        [self trackPresentation];
         [self trackPointer];
         if (self.window.delegate != self) {
             self.windowDelegate = self.window.delegate;

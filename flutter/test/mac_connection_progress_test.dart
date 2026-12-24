@@ -70,7 +70,7 @@ void main() {
     progress.reveal();
     await tester.pump();
     expect(opacity(tester), 1);
-    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 300));
     expect(opacity(tester), closeTo(.5, .05));
     await tester.pumpAndSettle();
     expect(find.byType(MacDisplayWait), findsNothing);
@@ -110,29 +110,56 @@ void main() {
     expect(find.byType(MacDisplayWait), findsNothing);
   });
 
-  testWidgets('resize fade reverses cleanly when another size is requested',
+  testWidgets('first desktop stays covered during the system Space animation',
       (tester) async {
-    Future<void> show(Size? size) => tester.pumpWidget(MaterialApp(
-          home: Scaffold(
-            body: MacWaitFade(
-              child: size == null
-                  ? null
-                  : MacDisplayWait.resizing(size: size, status: 'Adjusting'),
-            ),
-          ),
-        ));
-    await show(null);
-    await show(const Size(1600, 900));
+    final progress = MacConnectionProgress()..begin('Studio');
+    final moving = ValueNotifier(true);
+    addTearDown(moving.dispose);
+    await tester.pumpWidget(MaterialApp(
+        home: MacConnectionLayer(
+            progress: progress,
+            moving: moving,
+            localize: (s) => s,
+            onCancel: () {})));
     await tester.pump(const Duration(milliseconds: 160));
-    await show(null);
-    await tester.pump(const Duration(milliseconds: 100));
-    expect(opacity(tester), closeTo(.5, .05));
-    await show(const Size(1728, 1084));
-    expect(find.text('1728 × 1084'), findsOneWidget);
-    expect(find.text('1600 × 900'), findsNothing);
-    await tester.pump(const Duration(milliseconds: 150));
+    progress.reveal();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
     expect(opacity(tester), 1);
-    await show(null);
+    moving.value = false;
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(opacity(tester), greaterThan(.7));
+    await tester.pump(const Duration(milliseconds: 220));
+    expect(opacity(tester), lessThan(.3));
+    await tester.pumpAndSettle();
+    expect(find.byType(MacDisplayWait), findsNothing);
+  });
+
+  testWidgets('a late Space change never brightens an outgoing wait page',
+      (tester) async {
+    final progress = MacConnectionProgress()..begin('Studio');
+    final moving = ValueNotifier(false);
+    addTearDown(moving.dispose);
+    await tester.pumpWidget(MaterialApp(
+        home: MacConnectionLayer(
+            progress: progress,
+            moving: moving,
+            localize: (s) => s,
+            onCancel: () {})));
+    await tester.pump(const Duration(milliseconds: 180));
+    progress.reveal();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 245));
+    final before = opacity(tester);
+    moving.value = true;
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 520));
+    expect(opacity(tester), closeTo(before, .01));
+    moving.value = false;
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(opacity(tester), lessThan(before));
     await tester.pumpAndSettle();
     expect(find.byType(MacDisplayWait), findsNothing);
   });

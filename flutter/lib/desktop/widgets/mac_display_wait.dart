@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -11,21 +12,24 @@ import '../../models/mac_connection_progress.dart';
 /// cover immediately so it cannot intercept their keyboard or pointer input.
 class MacConnectionLayer extends StatelessWidget {
   final MacConnectionProgress progress;
+  final ValueListenable<bool>? moving;
   final String Function(String) localize;
   final VoidCallback onCancel;
 
   const MacConnectionLayer({
     super.key,
     required this.progress,
+    this.moving,
     required this.localize,
     required this.onCancel,
   });
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-        listenable: progress,
+        listenable: Listenable.merge([progress, moving]),
         builder: (context, _) => MacWaitFade(
           immediate: progress.stage == MacConnectionStage.idle,
+          hold: moving?.value ?? false,
           child: !progress.visible
               ? null
               : Material(
@@ -54,8 +58,9 @@ class MacConnectionLayer extends StatelessWidget {
 class MacWaitFade extends StatefulWidget {
   final Widget? child;
   final bool immediate;
+  final bool hold;
 
-  const MacWaitFade({super.key, this.child, this.immediate = false});
+  const MacWaitFade({super.key, this.child, this.immediate = false, this.hold = false});
 
   @override
   State<MacWaitFade> createState() => _MacWaitFadeState();
@@ -66,7 +71,7 @@ class _MacWaitFadeState extends State<MacWaitFade>
   late final _fade = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 130),
-    reverseDuration: const Duration(milliseconds: 200),
+    reverseDuration: const Duration(milliseconds: 600),
   );
   Widget? _painted;
   bool _reduce = false;
@@ -81,7 +86,8 @@ class _MacWaitFadeState extends State<MacWaitFade>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // A secondary engine may render only a single forced frame when a Space
     // changes. Do not leave a transparent, pointer-blocking layer behind.
-    if (_painted != null && state == AppLifecycleState.hidden) {
+    if (_painted != null && state == AppLifecycleState.hidden && !widget.hold &&
+        !WidgetsBinding.instance.framesEnabled) {
       _fade.value = widget.child == null ? 0 : 1;
       if (widget.child == null) setState(() => _painted = null);
     }
@@ -113,10 +119,24 @@ class _MacWaitFadeState extends State<MacWaitFade>
         _fade.forward();
       }
     } else if (_painted != null) {
-      if (immediate || widget.immediate || _fade.value == 0) {
+      if (widget.immediate || _reduce) {
         _fade.value = 0;
         _painted = null;
-      } else if (_fade.status != AnimationStatus.reverse) {
+      } else if (widget.hold) {
+        // Cocoa may animate a cached window for the entire original fade.
+        // Start the desktop reveal when the live window is visible again.
+        if (_fade.status == AnimationStatus.reverse) {
+          _fade.stop();
+        } else {
+          _fade.value = 1;
+        }
+      } else if (immediate || _fade.value == 0) {
+        _fade.value = 0;
+        _painted = null;
+      } else if (_fade.status != AnimationStatus.reverse || !_fade.isAnimating) {
+        // A fast peer can finish before the entrance animation. Still give
+        // the desktop a full reveal, but never brighten a partly faded page.
+        if (_fade.status == AnimationStatus.forward) _fade.value = 1;
         _fade.reverse().then((_) {
           if (mounted && widget.child == null) setState(() => _painted = null);
         });
@@ -160,12 +180,11 @@ class MacDisplayWait extends StatefulWidget {
   final String title;
   final String status;
   final String cancelLabel;
-  final VoidCallback? onCancel;
+  final VoidCallback onCancel;
   final int currentStep;
   final int elapsedSeconds;
   final bool fallback;
   final String Function(String) localize;
-  final Size? resolution;
 
   const MacDisplayWait({
     super.key,
@@ -177,20 +196,7 @@ class MacDisplayWait extends StatefulWidget {
     this.elapsedSeconds = 0,
     this.fallback = false,
     this.localize = _english,
-  }) : resolution = null;
-
-  const MacDisplayWait.resizing({
-    super.key,
-    required Size size,
-    required this.status,
-  })  : resolution = size,
-        title = '',
-        cancelLabel = '',
-        onCancel = null,
-        currentStep = 3,
-        elapsedSeconds = 0,
-        fallback = false,
-        localize = _english;
+  });
 
   @override
   State<MacDisplayWait> createState() => _MacDisplayWaitState();
@@ -205,12 +211,10 @@ class _MacDisplayWaitState extends State<MacDisplayWait>
   @override
   void initState() {
     super.initState();
-    if (widget.onCancel != null) {
-      final start = widget.elapsedSeconds;
-      _elapsed.value = start;
-      _clock = Timer.periodic(
-          const Duration(seconds: 1), (t) => _elapsed.value = start + t.tick);
-    }
+    final start = widget.elapsedSeconds;
+    _elapsed.value = start;
+    _clock = Timer.periodic(
+        const Duration(seconds: 1), (t) => _elapsed.value = start + t.tick);
   }
 
   late final _motion = AnimationController(
@@ -223,10 +227,9 @@ class _MacDisplayWaitState extends State<MacDisplayWait>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (widget.onCancel != null && _visible) {
+    if (_visible) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted &&
-            widget.onCancel != null &&
             _visible &&
             _cancelFocus.canRequestFocus &&
             !_cancelFocus.hasFocus) {
@@ -372,9 +375,8 @@ class _MacDisplayWaitState extends State<MacDisplayWait>
 
   @override
   Widget build(BuildContext context) {
-    final size = widget.resolution;
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final foreground = dark || size != null
+    final foreground = dark
         ? const Color(0xfff4f8ff)
         : const Color(0xff182b50);
     final accent = dark ? const Color(0xff9cddff) : const Color(0xff1857bc);
@@ -389,70 +391,7 @@ class _MacDisplayWaitState extends State<MacDisplayWait>
       ),
     );
 
-    if (size != null) {
-      return Stack(
-        fit: StackFit.expand,
-        children: [
-          const ColoredBox(color: Color(0x75061020)),
-          Center(
-            child: FractionallySizedBox(
-              widthFactor: 0.86,
-              heightFactor: 0.86,
-              child: Center(
-                child: AspectRatio(
-                  aspectRatio: size.aspectRatio,
-                  child: RepaintBoundary(
-                    child: CustomPaint(
-                      painter: _DisplayPainter(
-                        _motion,
-                        frame: true,
-                        dark: true,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          Center(
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: const Color(0xc919253e),
-                  border: Border.all(color: Colors.white24),
-                  borderRadius: BorderRadius.circular(21),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 28,
-                    vertical: 16,
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        '${size.width.round()} × ${size.height.round()}',
-                        style: TextStyle(
-                          color: foreground,
-                          fontSize: 29,
-                          fontWeight: FontWeight.w600,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      label,
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
-      );
-    }
-
-    final cancel = widget.onCancel!;
+    final cancel = widget.onCancel;
     return CallbackShortcuts(
       bindings: {const SingleActivator(LogicalKeyboardKey.escape): cancel},
       child: Focus(
@@ -497,7 +436,6 @@ class _MacDisplayWaitState extends State<MacDisplayWait>
                             child: CustomPaint(
                               painter: _DisplayPainter(
                                 _motion,
-                                frame: false,
                                 dark: dark,
                               ),
                             ),
@@ -557,20 +495,15 @@ class _MacDisplayWaitState extends State<MacDisplayWait>
 
 class _DisplayPainter extends CustomPainter {
   final Animation<double> motion;
-  final bool frame;
   final bool dark;
 
-  _DisplayPainter(this.motion, {required this.frame, required this.dark})
+  _DisplayPainter(this.motion, {required this.dark})
       : super(repaint: motion);
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
     final phase = motion.value * math.pi * 2;
-    if (frame) {
-      _edge(canvas, (Offset.zero & size).deflate(1), 18, phase);
-      return;
-    }
     canvas.save();
     canvas.translate(size.width / 2, size.height / 2);
     final scale = math.min(size.width / 460, size.height / 198);
@@ -657,7 +590,7 @@ class _DisplayPainter extends CustomPainter {
     final outline = RRect.fromRectAndRadius(rect, Radius.circular(radius));
     final edge = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = frame ? 2.0 : 1.5
+      ..strokeWidth = 1.5
       ..shader = SweepGradient(
         colors: const [
           Color(0xff77ccff),
@@ -671,12 +604,12 @@ class _DisplayPainter extends CustomPainter {
       ).createShader(rect);
     canvas.drawRRect(outline, edge);
     edge
-      ..strokeWidth = frame ? 8 : 5
-      ..maskFilter = MaskFilter.blur(BlurStyle.normal, frame ? 9 : 5);
+      ..strokeWidth = 5
+      ..maskFilter = MaskFilter.blur(BlurStyle.normal, 5);
     canvas.drawRRect(outline, edge);
   }
 
   @override
   bool shouldRepaint(_DisplayPainter old) =>
-      motion != old.motion || frame != old.frame || dark != old.dark;
+      motion != old.motion || dark != old.dark;
 }
