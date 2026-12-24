@@ -227,13 +227,14 @@ class _RemotePageState extends State<RemotePage>
       display: widget.display,
       displays: widget.displays,
     );
+    // Record the wait before a fast peer can send its first display stage.
+    if (isMacOS && !_ffi.closed && !_ffi.dialogManager.hasDialogs &&
+        !_ffi.ffiModel.pi.isSet.value) {
+      _ffi.ffiModel.showConnecting(_ffi.dialogManager);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
-      if (!mounted ||
-          _ffi.closed ||
-          (isMacOS && (_ffi.dialogManager.hasDialogs || _ffi.ffiModel.pi.isSet.value))) {
-        return;
-      }
+      if (!mounted || _ffi.closed || isMacOS) return;
       _ffi.ffiModel.showConnecting(_ffi.dialogManager);
     });
     WakelockManager.enable(_uniqueKey);
@@ -952,12 +953,14 @@ class _RemotePageState extends State<RemotePage>
                 Positioned.fill(
                   child: ValueListenableBuilder<Size?>(
                     valueListenable: _ffi.ffiModel.macResize.visible,
-                    builder: (context, size, _) => size == null
-                        ? const SizedBox.shrink()
+                    builder: (context, size, _) => MacWaitFade(
+                      child: size == null
+                        ? null
                         : MacDisplayWait.resizing(
                             size: size,
                             status: translate('Adjusting display size'),
                           ),
+                    ),
                   ),
                 ),
               if (isMacOS)
@@ -993,7 +996,7 @@ class _RemotePageState extends State<RemotePage>
       );
     }
 
-    return Scaffold(
+    final desktop = Scaffold(
       backgroundColor: Theme.of(context).colorScheme.background,
       body: Obx(() {
         final imageReady = _ffi.ffiModel.pi.isSet.isTrue &&
@@ -1005,7 +1008,7 @@ class _RemotePageState extends State<RemotePage>
               const Duration(milliseconds: 3000)) {
             // `dismissAll()` is to ensure that the state is clean.
             // It's ok to call dismissAll() here.
-            _ffi.dialogManager.dismissAll();
+            _ffi.dialogManager.dismissAll(keepConnectionWait: isMacOS);
             // Recreate the block state to refresh the state.
             _blockableOverlayState = BlockableOverlayState();
             _blockableOverlayState.applyFfi(_ffi);
@@ -1023,6 +1026,21 @@ class _RemotePageState extends State<RemotePage>
         }
       }),
     );
+    if (!isMacOS) return desktop;
+    // Both the dialog overlay and video subtree are replaced at first image.
+    // Keep the wait layer above their common ancestor throughout the reveal.
+    final waitLayer = MacConnectionLayer(
+      progress: _ffi.dialogManager.macConnection,
+      localize: translate,
+      onCancel: () => closeConnection(id: widget.id),
+    );
+    return Stack(fit: StackFit.expand, children: [
+      desktop,
+      if (widget.tabController == null)
+        waitLayer
+      else
+        Obx(() => _isSelectedTab ? waitLayer : const SizedBox.shrink()),
+    ]);
   }
 
   @override

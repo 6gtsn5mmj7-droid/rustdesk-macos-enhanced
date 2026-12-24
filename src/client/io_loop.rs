@@ -2525,6 +2525,17 @@ impl<T: InvokeUiSession> Remote<T> {
                         self.handler.lc.write().unwrap().supported_encoding = e;
                     }
                     #[cfg(all(target_os = "macos", feature = "flutter"))]
+                    Some(misc::Union::MacDisplayStage(stage)) => {
+                        use base::message_proto::MacDisplayStage;
+                        let name = match stage.enum_value() {
+                            Ok(MacDisplayStage::WaitingForSharedDisplay) => "sharing",
+                            Ok(MacDisplayStage::CheckingDisplays) => "checking",
+                            Ok(MacDisplayStage::ConfiguringVirtualDisplay) => "preparing",
+                            _ => return true,
+                        };
+                        self.handler.mac_display_progress(name);
+                    }
+                    #[cfg(all(target_os = "macos", feature = "flutter"))]
                     Some(misc::Union::MacDisplayUpdatedV1(ok)) => {
                         self.handler.set_platform_additions(if ok && misc.mac_virtual_hdr {
                             r#"{"mac_display_update_failed":false,"mac_virtual_hdr":true}"#

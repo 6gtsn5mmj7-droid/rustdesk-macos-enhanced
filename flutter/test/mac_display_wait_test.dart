@@ -73,7 +73,7 @@ void main() {
           home: Scaffold(
             body: MacDisplayWait(
               title: 'Studio',
-              connected: connected,
+              currentStep: connected ? 3 : 0,
               status: connected ? 'Waiting for image' : 'Connecting',
               cancelLabel: 'Cancel',
               onCancel: () => cancels++,
@@ -86,7 +86,7 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     expect(cancels, 1);
     await show(true);
-    expect(find.byIcon(Icons.check_circle_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.check_circle_rounded), findsNWidgets(3));
     expect(find.text('Waiting for image'), findsOneWidget);
     await tester.tap(find.text('Cancel'));
     expect(cancels, 2);
@@ -106,7 +106,7 @@ void main() {
           title: 'A long name ' * 20,
           status: 'Connecting',
           cancelLabel: 'Cancel',
-          connected: false,
+          currentStep: 0,
           onCancel: () {},
         ),
         const MacDisplayWait.resizing(
@@ -152,7 +152,7 @@ void main() {
               title: 'Studio',
               status: 'Connecting',
               cancelLabel: 'Cancel',
-              connected: false,
+              currentStep: 0,
               onCancel: () => cancelled = true,
             ));
     Overlay.of(tester.element(find.byType(Scaffold))).insert(entry);

@@ -759,6 +759,11 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    fn mac_display_progress(&self, stage: &'static str) {
+        self.push_event("mac_display_progress", &[("stage", stage)], &[]);
+    }
+
     fn set_fingerprint(&self, fingerprint: String) {
         self.push_event("fingerprint", &[("fingerprint", &fingerprint)], &[]);
     }

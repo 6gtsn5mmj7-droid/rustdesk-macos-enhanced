@@ -39,6 +39,7 @@ import 'desktop/pages/file_manager_page.dart' as desktop_file_manager;
 import 'desktop/pages/view_camera_page.dart' as desktop_view_camera;
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'models/model.dart';
+import 'models/mac_connection_progress.dart';
 import 'models/platform_model.dart';
 
 import 'package:flutter_hbb/native/win32.dart'
@@ -785,7 +786,9 @@ class OverlayKeyState {
 
 class OverlayDialogManager {
   final Map<String, Dialog> _dialogs = {};
-  bool get hasDialogs => _dialogs.isNotEmpty;
+  late final macConnection = MacConnectionProgress();
+  bool get hasModalDialogs => _dialogs.isNotEmpty;
+  bool get hasDialogs => hasModalDialogs || (isMacOS && macConnection.visible);
   VoidCallback? onLoginWait;
   var _overlayKeyState = OverlayKeyState();
   int _tagCount = 0;
@@ -811,7 +814,8 @@ class OverlayDialogManager {
     _overlayKeyState = overlayKeyState;
   }
 
-  void dismissAll() {
+  void dismissAll({bool keepConnectionWait = false}) {
+    if (isMacOS && !keepConnectionWait) macConnection.dismiss();
     _dialogs.forEach((key, value) {
       value.complete(null);
       BackButtonInterceptor.removeByName(key);
@@ -839,6 +843,8 @@ class OverlayDialogManager {
           "[OverlayDialogManager] Failed to show dialog, _overlayState is null, call [setOverlayState] first");
     }
 
+    // Authentication, permission and error dialogs always take precedence.
+    if (isMacOS) macConnection.dismiss();
     final String dialogTag;
     if (tag != null) {
       dialogTag = tag;
@@ -1205,6 +1211,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
         ),
       );
       dialogManager.dismissAll();
+      dialogManager.onLoginWait?.call();
     }
 
     dialogManager.show(

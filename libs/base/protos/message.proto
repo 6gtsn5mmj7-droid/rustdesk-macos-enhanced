@@ -93,6 +93,7 @@ message LoginRequest {
   string mac_display_v1 = 1002; // Optional, bounded JSON. Empty retains pre-v1 behavior.
   bool mac_display_points = 1003; // Can use Quartz points independently of per-display video density.
   bool mac_virtual_hdr = 1004; // Request HDR on the virtual desktop only. v1 stays SDR for older receivers.
+  bool mac_display_progress = 1005; // Can show pre-PeerInfo display setup events.
 }
 
 message Terminal {
@@ -847,6 +848,15 @@ message MessageQuery {
   int32 switch_display = 1;
 }
 
+// Informational only. Authentication, display and privacy results still
+// come from the existing login response and the first decoded video frame.
+enum MacDisplayStage {
+  MacDisplayStageUnknown = 0;
+  WaitingForSharedDisplay = 1;
+  CheckingDisplays = 2;
+  ConfiguringVirtualDisplay = 3;
+}
+
 message Misc {
   bool mac_virtual_hdr = 1004; // Request or confirmation accompanying a Mac display update.
   oneof union {
@@ -893,6 +903,7 @@ message Misc {
     uint64 request_cursor_data = 39;
     string mac_display_update_v1 = 1002;
     bool mac_display_updated_v1 = 1003;
+    MacDisplayStage mac_display_stage = 1005;
   }
 }
 

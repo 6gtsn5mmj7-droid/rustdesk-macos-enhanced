@@ -1395,6 +1395,11 @@ void showElevationError(SessionID sessionId, String type, String title,
 void showWaitAcceptDialog(SessionID sessionId, String type, String title,
     String text, OverlayDialogManager dialogManager) {
   dialogManager.dismissAll();
+  if (isMacOS && dialogManager.onLoginWait != null) {
+    dialogManager.onLoginWait!();
+    dialogManager.macConnection.waitingForApproval();
+    return;
+  }
   dialogManager.show((setState, close, context) {
     onCancel() {
       closeConnection();

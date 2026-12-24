@@ -2624,7 +2624,7 @@ class _AboutState extends State<_About> {
     return futureBuilder(future: () async {
       final license = await bind.mainGetLicense();
       final baseVersion = await bind.mainGetVersion();
-      final version = isMacOS ? '$baseVersion Enhanced.25' : baseVersion;
+      final version = isMacOS ? '$baseVersion Enhanced.26' : baseVersion;
       final buildDate = await bind.mainGetBuildDate();
       final fingerprint = await bind.mainGetFingerprint();
       final myId = await bind.mainGetMyId();

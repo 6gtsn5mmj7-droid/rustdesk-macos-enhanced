@@ -181,6 +181,7 @@ pub(crate) fn configure_login(login: &mut LoginRequest, saved: &str) {
         login.mac_virtual_hdr =
             matches!(request, Request::Dynamic { .. }) && value["hdrVideo"] == true;
         login.request_better_display = matches!(request, Request::Preset {});
+        login.mac_display_progress = matches!(request, Request::Dynamic { .. });
         login.mac_display_points =
             matches!(request, Request::Dynamic {screens, ..} if screens.len() > 1);
         login.mac_display_v1 = text;
@@ -575,10 +576,12 @@ mod tests {
         };
         configure_login(&mut login, "");
         assert!(login.request_better_display);
+        assert!(!login.mac_display_progress);
         for mode in ["follow", "physical", "preset"] {
             let saved = serde_json::json!({"request":{"mode":mode},"screens":[1]});
             configure_login(&mut login, &saved.to_string());
             assert_eq!(login.request_better_display, mode == "preset");
+            assert!(!login.mac_display_progress);
             assert_eq!(login.mac_display_v1, saved["request"].to_string());
         }
         configure_login(
@@ -592,6 +595,7 @@ mod tests {
         ));
         assert!(!login.mac_display_v1.contains("followWindow"));
         assert!(!login.mac_display_points);
+        assert!(login.mac_display_progress);
         let mut two: serde_json::Value = serde_json::from_str(DYNAMIC).unwrap();
         let first = two["screens"][0].clone();
         two["screens"] = serde_json::json!([first, first]);

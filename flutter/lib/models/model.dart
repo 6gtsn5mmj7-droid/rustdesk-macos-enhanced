@@ -20,7 +20,6 @@ import 'package:flutter_hbb/models/group_model.dart';
 import 'mac_display_preference.dart';
 import 'mac_display_plan.dart';
 import 'mac_display_transition.dart';
-import '../desktop/widgets/mac_display_wait.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
@@ -433,6 +432,10 @@ class FfiModel with ChangeNotifier {
   }
 
   handleCachedPeerData(CachedPeerData data, String peerId) async {
+    if (_useMacWait) {
+      cachedPeerData.peerInfo = {...data.peerInfo};
+      waitForFirstImage.value = true;
+    }
     handleMsgBox({
       'type': 'success',
       'title': 'Successful',
@@ -482,10 +485,13 @@ class FfiModel with ChangeNotifier {
           }
         }
       } else if (name == 'connection_ready') {
+        if (_useMacWait) parent.target?.dialogManager.macConnection.connected();
         if (isMacOS) parent.target?.imageModel.clearMacHDR();
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
         resetRestartReconnectState();
+      } else if (name == 'mac_display_progress' && _useMacWait) {
+        parent.target?.dialogManager.macConnection.display(evt['stage'] ?? '');
       } else if (name == 'switch_display') {
         // switch display is kept for backward compatibility
         handleSwitchDisplay(evt, sessionId, peerId);
@@ -863,6 +869,10 @@ class FfiModel with ChangeNotifier {
   _handleUseTextureRender(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) {
     parent.target?.imageModel.setUseTextureRender(evt['v'] == 'Y');
+    if (_useMacWait &&
+        (!_pi.isSet.value || parent.target!.dialogManager.hasDialogs)) {
+      return;
+    }
     waitForFirstImage.value = true;
     isRefreshing = true;
     showConnectedWaitingForImage(parent.target!.dialogManager, sessionId,
@@ -1311,20 +1321,7 @@ class FfiModel with ChangeNotifier {
       return;
     }
     macResize.clear();
-    final name = _macWaitTitle();
-    final peerId = parent.target!.id;
-    final tag = '$sessionId-mac-connecting';
-    dialogs.dismissByTag(tag);
-    dialogs.show((setState, close, context) => MacDisplayWait(
-          title: name,
-          status: translate(loggingIn ? 'Logging in...' : 'Connecting...'),
-          connected: false,
-          cancelLabel: translate('Cancel'),
-          onCancel: () {
-            close();
-            closeConnection(id: peerId);
-          },
-        ), tag: tag);
+    dialogs.macConnection.begin(_macWaitTitle(), loggingIn: loggingIn);
   }
 
   Future<void> showRelayHintDialog(
@@ -1384,37 +1381,32 @@ class FfiModel with ChangeNotifier {
 
   void showConnectedWaitingForImage(OverlayDialogManager dialogManager,
       SessionID sessionId, String type, String title, String text) {
-    final peerId = _useMacWait ? parent.target!.id : null;
     onClose() {
-      closeConnection(id: peerId);
+      closeConnection();
     }
 
     if (waitForFirstImage.isFalse) return;
+    if (_useMacWait && dialogManager.hasModalDialogs) return;
     // A second show under the same tag would orphan the first overlay: no dismiss can reach it.
     clearWaitingForImage(dialogManager, sessionId);
-    final name = peerId != null ? _macWaitTitle() : null;
-    if (name != null) {
-      dialogManager.dismissByTag('$sessionId-mac-connecting');
+    if (_useMacWait) {
       waitForImageTimer?.cancel();
+      // PeerInfo can still be loading options when the wait event arrives.
+      final status = cachedPeerData.peerInfo['mac_display_status']?.toString() ?? '';
+      dialogManager.macConnection.waitingForImage(_macWaitTitle(),
+          fallback: macDisplayNotice(status) != null);
+    } else {
+      dialogManager.show(
+        (setState, close, context) => CustomAlertDialog(
+            title: null,
+            content: SelectionArea(child: msgboxContent(type, title, text)),
+            actions: [
+              dialogButton("Cancel", onPressed: onClose, isOutline: true)
+            ],
+            onCancel: onClose),
+        tag: '$sessionId-waiting-for-image',
+      );
     }
-    dialogManager.show(
-      (setState, close, context) => name != null
-          ? MacDisplayWait(
-              title: name,
-              status: translate(kMsgboxTextWaitingForImage),
-              connected: true,
-              cancelLabel: translate('Cancel'),
-              onCancel: onClose,
-            )
-          : CustomAlertDialog(
-              title: null,
-              content: SelectionArea(child: msgboxContent(type, title, text)),
-              actions: [
-                dialogButton("Cancel", onPressed: onClose, isOutline: true)
-              ],
-              onCancel: onClose),
-      tag: '$sessionId-waiting-for-image',
-    );
     waitForImageDialogShow.value = true;
     waitForImageTimer = Timer(Duration(milliseconds: 1500), () {
       if (waitForFirstImage.isTrue && !isRefreshing) {
@@ -1573,11 +1565,17 @@ class FfiModel with ChangeNotifier {
     cachedPeerData.peerInfo = {...evt};
     // Do not cache resolutions, because a new display connection have different resolutions.
     cachedPeerData.peerInfo.remove('resolutions');
+    if (_useMacWait) {
+      // Set this before the first await: a retry may still have an old
+      // frame on screen, and the new first frame can already be in flight.
+      waitForFirstImage.value = true;
+      isRefreshing = false;
+    }
 
     // Recent peer is updated by handle_peer_info(ui_session_interface.rs) --> handle_peer_info(client.rs) --> save_config(client.rs)
     bind.mainLoadRecentPeers();
 
-    parent.target?.dialogManager.dismissAll();
+    parent.target?.dialogManager.dismissAll(keepConnectionWait: _useMacWait);
     _pi.version = evt['version'];
     // Note: Relative mouse mode is NOT auto-enabled on connect.
     // Users must manually enable it via toolbar or keyboard shortcut (Ctrl+Alt+Shift+M).
@@ -1738,7 +1736,7 @@ class FfiModel with ChangeNotifier {
         _reconnects = 1;
         _offlineReconnectStartTime = null;
         resetRestartReconnectState();
-        waitForFirstImage.value = true;
+        if (!_useMacWait) waitForFirstImage.value = true;
         isRefreshing = false;
       }
       Map<String, dynamic> features = json.decode(evt['features']);
@@ -2335,13 +2333,15 @@ class ImageModel with ChangeNotifier {
     _webDecodingRgba = false;
   }
 
-  onRgba(int display, Uint8List rgba) async {
+  Future<bool> onRgba(int display, Uint8List rgba) async {
     try {
-      await decodeAndUpdate(display, rgba);
+      return await decodeAndUpdate(display, rgba);
     } catch (e) {
       debugPrint('onRgba error: $e');
+      return false;
+    } finally {
+      platformFFI.nextRgba(sessionId, display);
     }
-    platformFFI.nextRgba(sessionId, display);
   }
 
   // web only: image already created from a decoded WebCodecs frame
@@ -2350,9 +2350,17 @@ class ImageModel with ChangeNotifier {
     await update(image, isCurrentSession: isCurrentSession);
   }
 
-  decodeAndUpdate(int display, Uint8List rgba) async {
+  Future<bool> decodeAndUpdate(int display, Uint8List rgba) async {
     final pid = parent.target?.id;
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
+    final macDesktop = isMacOS && parent.target?.connType == ConnType.defaultConn;
+    if (macDesktop && (rect == null || rect.isEmpty ||
+        rgba.lengthInBytes < rect.width * rect.height * 4)) {
+      return false;
+    }
+    final screen = macDesktop
+        ? parent.target?.ffiModel.pi.tryGetDisplayIfNotAllDisplay(display: display)?.macDisplayId
+        : null;
     final image = await img.decodeImageFromPixels(
       rgba,
       rect?.width.toInt() ?? 0,
@@ -2363,9 +2371,19 @@ class ImageModel with ChangeNotifier {
     );
     if (parent.target?.id != pid) {
       image?.dispose();
-      return;
+      return false;
     }
-    await update(image);
+    if (macDesktop && image == null) return false;
+    bool current() {
+      final ffi = parent.target;
+      if (ffi == null || ffi.closed || ffi.id != pid) return false;
+      final pi = ffi.ffiModel.pi;
+      return (pi.currentDisplay == display || pi.currentDisplay == kAllDisplayValue) &&
+          pi.getDisplayRect(display) == rect &&
+          pi.tryGetDisplayIfNotAllDisplay(display: display)?.macDisplayId == screen;
+    }
+    await update(image, isCurrentSession: macDesktop ? current : null);
+    return image != null && identical(_image, image);
   }
 
   Future<void> update(ui.Image? image,
@@ -4676,8 +4694,15 @@ class FFI {
           }
           final rgba = platformFFI.getRgba(sessionId, display, sz);
           if (rgba != null) {
-            onEvent2UIRgba(display: display);
-            await imageModel.onRgba(display, rgba);
+            if (isMacOS && connType == ConnType.defaultConn) {
+              // Do not fade into an empty canvas on a slow or failed decode.
+              if (await imageModel.onRgba(display, rgba) && !closed) {
+                await onEvent2UIRgba(display: display);
+              }
+            } else {
+              onEvent2UIRgba(display: display);
+              await imageModel.onRgba(display, rgba);
+            }
           } else {
             platformFFI.nextRgba(sessionId, display);
           }
@@ -4703,6 +4728,11 @@ class FFI {
   }
 
   Future<void> onEvent2UIRgba({int? display}) async {
+    if (isMacOS && connType == ConnType.defaultConn && display != null &&
+        ffiModel.pi.currentDisplay != kAllDisplayValue &&
+        ffiModel.pi.currentDisplay != display) {
+      return;
+    }
     if (isMacOS && display != null && ffiModel.macResize.pending) {
       final screen = ffiModel.pi.tryGetDisplayIfNotAllDisplay(display: display);
       if (screen != null) {
@@ -4715,6 +4745,9 @@ class FFI {
       clearWaitingForImage(dialogManager, sessionId);
     }
     if (ffiModel.waitForFirstImage.value == true) {
+      if (isMacOS && connType == ConnType.defaultConn) {
+        dialogManager.macConnection.reveal();
+      }
       ffiModel.waitForFirstImage.value = false;
       ffiModel.cancelPendingRestoreTimer();
       ffiModel.resetRestartReconnectState();
