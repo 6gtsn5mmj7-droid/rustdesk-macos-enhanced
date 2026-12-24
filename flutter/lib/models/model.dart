@@ -1287,6 +1287,7 @@ class FfiModel with ChangeNotifier {
     // A connection string may contain routing and authentication options.
     // Use only the separately stored alias or hostname as the display name.
     final peer = macDisplayPeerId(parent.target!.id);
+    if (peer.isEmpty) return translate('Remote desktop');
     final alias = bind.mainGetPeerOptionSync(id: peer, key: 'alias').trim();
     if (alias.isNotEmpty) return alias;
     if (_pi.hostname.isNotEmpty) return _pi.hostname;
@@ -1392,7 +1393,10 @@ class FfiModel with ChangeNotifier {
     // A second show under the same tag would orphan the first overlay: no dismiss can reach it.
     clearWaitingForImage(dialogManager, sessionId);
     final name = peerId != null ? _macWaitTitle() : null;
-    if (name != null) dialogManager.dismissByTag('$sessionId-mac-connecting');
+    if (name != null) {
+      dialogManager.dismissByTag('$sessionId-mac-connecting');
+      waitForImageTimer?.cancel();
+    }
     dialogManager.show(
       (setState, close, context) => name != null
           ? MacDisplayWait(
