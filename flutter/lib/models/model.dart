@@ -19,6 +19,8 @@ import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/group_model.dart';
 import 'mac_display_preference.dart';
 import 'mac_display_plan.dart';
+import 'mac_display_transition.dart';
+import '../desktop/widgets/mac_display_wait.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
@@ -113,10 +115,12 @@ class FfiModel with ChangeNotifier {
   final privacyNotice = 0.obs;
   MacDisplayPreference? _pendingMacDisplay;
   final macDisplays = MacDisplaySession();
+  final macResize = MacDisplayTransition();
   bool _isMonitorWindow = false;
 
   void _clearMacLease() {
     if (!macDisplays.active) return;
+    macResize.clear();
     macDisplays.clear();
     for (final key in [
       'mac_display_status', 'mac_display_ids', 'mac_physical_disconnected',
@@ -130,6 +134,41 @@ class FfiModel with ChangeNotifier {
       isMacOS &&
       _pi.platform == kPeerPlatformMacOS &&
       parent.target?.connType == ConnType.defaultConn;
+
+  Size _logicalSize(Display display) => Size(
+        (display.width / display.scale).roundToDouble(),
+        (display.height / display.scale).roundToDouble(),
+      );
+
+  void beginMacResize(int index, int width, int height) {
+    if (!_macRemoteDesktop || waitForFirstImage.value) return;
+    final display = _pi.tryGetDisplayIfNotAllDisplay(display: index);
+    final id = display?.macDisplayId;
+    if (display == null || id == null) return;
+    macResize.start(id, Size(width.toDouble(), height.toDouble()),
+        _logicalSize(display));
+  }
+
+  // Use the actual outgoing logical dimensions, including scaling and
+  // rounding. No resize overlay for HDR-only updates or a background screen.
+  void _beginMacLayoutChange(String request) {
+    if (waitForFirstImage.value) return;
+    final screens = jsonDecode(request)['screens'] as List;
+    for (final display in _pi.getCurDisplays()) {
+      final id = display.macDisplayId;
+      if (id == null) continue;
+      final slot = macDisplays.ids.indexOf(id);
+      if (slot < 0 || slot >= screens.length) continue;
+      final mode = screens[slot];
+      final requested = Size(mode['width'].toDouble(), mode['height'].toDouble());
+      final current = _logicalSize(display);
+      if (requested != current) {
+        macResize.start(id, requested, current);
+        return;
+      }
+    }
+    macResize.clear();
+  }
 
   bool get _rememberMacDisplay =>
       _macRemoteDesktop &&
@@ -329,6 +368,7 @@ class FfiModel with ChangeNotifier {
     _pi = PeerInfo();
     privacyNotice.value = 0;
     macDisplays.clear();
+    macResize.clear();
     _pendingMacDisplay = null;
     lastUserDisplay = null;
     _cancelPendingMonitorRestore();
@@ -438,7 +478,7 @@ class FfiModel with ChangeNotifier {
               display < _pi.displays.length &&
               (_pi.currentDisplay == display ||
                   _pi.currentDisplay == kAllDisplayValue)) {
-            await ffi.onEvent2UIRgba();
+            await ffi.onEvent2UIRgba(display: display);
           }
         }
       } else if (name == 'connection_ready') {
@@ -884,6 +924,9 @@ class FfiModel with ChangeNotifier {
 
   Future<void> updateCurDisplay(SessionID sessionId,
       {updateCursorPos = false}) async {
+    if (isMacOS && macResize.pending) {
+      macResize.selectionChanged(_pi.getCurDisplays().map((d) => d.macDisplayId));
+    }
     final newRect = displaysRect();
     if (newRect == null) {
       return;
@@ -1019,6 +1062,7 @@ class FfiModel with ChangeNotifier {
         type == 'error' ||
         type == 'restarting' ||
         (type is String && type.contains('error'))) {
+      macResize.clear();
       parent.target?.inputModel.setRelativeMouseMode(false);
     }
 
@@ -1233,8 +1277,53 @@ class FfiModel with ChangeNotifier {
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
     dialogManager.dismissAll();
-    dialogManager.showLoading(translate('Connecting...'),
-        onCancel: closeConnection);
+    showConnecting(dialogManager);
+  }
+
+  bool get _useMacWait =>
+      isMacOS && parent.target?.connType == ConnType.defaultConn;
+
+  String _macWaitTitle() {
+    // A connection string may contain routing and authentication options.
+    // Use only the separately stored alias or hostname as the display name.
+    final peer = macDisplayPeerId(parent.target!.id);
+    final alias = bind.mainGetPeerOptionSync(id: peer, key: 'alias').trim();
+    if (alias.isNotEmpty) return alias;
+    if (_pi.hostname.isNotEmpty) return _pi.hostname;
+    final cached = bind.mainGetPeerSync(id: peer);
+    if (cached.isNotEmpty) {
+      try {
+        final data = jsonDecode(cached);
+        final info = data is Map ? data['info'] : null;
+        final name = info is Map ? info['hostname'] : null;
+        if (name is String && name.trim().isNotEmpty) return name.trim();
+      } on FormatException {
+        // There may be no cached peer on a first connection.
+      }
+    }
+    return translate('Remote desktop');
+  }
+
+  void showConnecting(OverlayDialogManager dialogs, {bool loggingIn = false}) {
+    if (!_useMacWait) {
+      dialogs.showLoading(translate('Connecting...'), onCancel: closeConnection);
+      return;
+    }
+    macResize.clear();
+    final name = _macWaitTitle();
+    final peerId = parent.target!.id;
+    final tag = '$sessionId-mac-connecting';
+    dialogs.dismissByTag(tag);
+    dialogs.show((setState, close, context) => MacDisplayWait(
+          title: name,
+          status: translate(loggingIn ? 'Logging in...' : 'Connecting...'),
+          connected: false,
+          cancelLabel: translate('Cancel'),
+          onCancel: () {
+            close();
+            closeConnection(id: peerId);
+          },
+        ), tag: tag);
   }
 
   Future<void> showRelayHintDialog(
@@ -1294,21 +1383,32 @@ class FfiModel with ChangeNotifier {
 
   void showConnectedWaitingForImage(OverlayDialogManager dialogManager,
       SessionID sessionId, String type, String title, String text) {
+    final peerId = _useMacWait ? parent.target!.id : null;
     onClose() {
-      closeConnection();
+      closeConnection(id: peerId);
     }
 
     if (waitForFirstImage.isFalse) return;
     // A second show under the same tag would orphan the first overlay: no dismiss can reach it.
     clearWaitingForImage(dialogManager, sessionId);
+    final name = peerId != null ? _macWaitTitle() : null;
+    if (name != null) dialogManager.dismissByTag('$sessionId-mac-connecting');
     dialogManager.show(
-      (setState, close, context) => CustomAlertDialog(
-          title: null,
-          content: SelectionArea(child: msgboxContent(type, title, text)),
-          actions: [
-            dialogButton("Cancel", onPressed: onClose, isOutline: true)
-          ],
-          onCancel: onClose),
+      (setState, close, context) => name != null
+          ? MacDisplayWait(
+              title: name,
+              status: translate(kMsgboxTextWaitingForImage),
+              connected: true,
+              cancelLabel: translate('Cancel'),
+              onCancel: onClose,
+            )
+          : CustomAlertDialog(
+              title: null,
+              content: SelectionArea(child: msgboxContent(type, title, text)),
+              actions: [
+                dialogButton("Cancel", onPressed: onClose, isOutline: true)
+              ],
+              onCancel: onClose),
       tag: '$sessionId-waiting-for-image',
     );
     waitForImageDialogShow.value = true;
@@ -1343,6 +1443,13 @@ class FfiModel with ChangeNotifier {
           label: 'invalid display size (${_rect!.width},${_rect!.height})');
     } else {
       final displays = _pi.getCurDisplays();
+      if (isMacOS && macResize.pending) {
+        for (final screen in displays) {
+          if (macResize.needsRefresh(screen.macDisplayId, _logicalSize(screen))) {
+            bind.sessionRefresh(sessionId: sessionId, display: _pi.displays.indexOf(screen));
+          }
+        }
+      }
       if (displays.length == 1) {
         bind.sessionSetSize(
           sessionId: sessionId,
@@ -1561,6 +1668,7 @@ class FfiModel with ChangeNotifier {
         macDisplays.start(evt, saved, parent.target?.inputModel.imageWidgetSize,
             _isMonitorWindow ? null : (request) {
           if (keyboard && !viewOnly && parent.target?.closed == false) {
+            _beginMacLayoutChange(request);
             bind.sessionSetFlutterOption(sessionId: sessionId,
                 k: MacDisplayPlan.updateKey, v: request);
           }
@@ -1885,13 +1993,27 @@ class FfiModel with ChangeNotifier {
       for (int i = 0; i < displays.length; ++i) {
         newDisplays.add(evtToDisplay(displays[i]));
       }
+      final selected = _pi.currentDisplay;
+      final moved = _macRemoteDesktop && macDisplays.active
+          ? macDisplays.movedIndex(
+              selected,
+              _pi.tryGetDisplayIfNotAllDisplay()?.macDisplayId,
+              newDisplays.map((d) => d.macDisplayId).toList())
+          : null;
       _pi.displays.value = newDisplays;
       _pi.displaysCount.value = _pi.displays.length;
       if (macDisplays.lostAll(newDisplays.map((d) => d.macDisplayId))) {
         _clearMacLease();
       }
 
-      if (_pi.currentDisplay == kAllDisplayValue) {
+      if (moved != null && parent.target != null) {
+        // A change of index requires a new video subscription as well as
+        // switching the local canvas. Do not change the user's preference.
+        if (lastUserDisplay == selected) lastUserDisplay = moved;
+        cachedPeerData.peerInfo['current_display'] = moved.toString();
+        openMonitorInTheSameTab(moved, parent.target!, _pi,
+            recordSelection: false, updateCursorPos: false);
+      } else if (_pi.currentDisplay == kAllDisplayValue) {
         updateCurDisplay(sessionId);
         // to-do: What if the displays are changed?
       } else {
@@ -1954,6 +2076,7 @@ class FfiModel with ChangeNotifier {
           }
         }
         if (macDisplays.canUpdate && updateJson['mac_display_update_failed'] == true) {
+          macResize.clear();
           macDisplays.retryOnNextChange();
           showToast('远端未能应用显示设置，请检查显示助手或重新连接。');
         }
@@ -4549,7 +4672,7 @@ class FFI {
           }
           final rgba = platformFFI.getRgba(sessionId, display, sz);
           if (rgba != null) {
-            onEvent2UIRgba();
+            onEvent2UIRgba(display: display);
             await imageModel.onRgba(display, rgba);
           } else {
             platformFFI.nextRgba(sessionId, display);
@@ -4567,7 +4690,7 @@ class FFI {
             return;
           }
           textureModel.setTextureType(display: display, gpuTexture: gpuTexture);
-          onEvent2UIRgba();
+          onEvent2UIRgba(display: display);
         }
       }();
     });
@@ -4575,7 +4698,13 @@ class FFI {
     this.id = id;
   }
 
-  Future<void> onEvent2UIRgba() async {
+  Future<void> onEvent2UIRgba({int? display}) async {
+    if (isMacOS && display != null && ffiModel.macResize.pending) {
+      final screen = ffiModel.pi.tryGetDisplayIfNotAllDisplay(display: display);
+      if (screen != null) {
+        ffiModel.macResize.frame(screen.macDisplayId, ffiModel._logicalSize(screen));
+      }
+    }
     if (ffiModel.waitForImageDialogShow.isTrue) {
       ffiModel.waitForImageDialogShow.value = false;
       ffiModel.waitForImageTimer?.cancel();

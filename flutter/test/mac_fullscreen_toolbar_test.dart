@@ -183,6 +183,10 @@ void main() {
       (tester) async {
     await show(tester);
     expect(bar['title'], 'TS Mac Mini');
+    expect(bar['captions']['display'], 'Display');
+    expect(bar['captions']['keyboard'], 'Keyboard');
+    expect(bar['captions']['record'], 'Recording');
+    expect(bar['labels']['record'], 'Start session recording');
     expect(bar['hidden'], false);
     expect(
         (bar['labels'] as Map).keys,
@@ -201,6 +205,7 @@ void main() {
     await tester.pumpAndSettle();
     expect((bar['screens'] as List).length, 3);
     expect(bar['current'], 1);
+    expect(bar['captions']['cycle'], 'Switch display');
     expect((bar['labels'] as Map).keys,
         containsAll(['cycle', 'screen0', 'screen1', 'screen2', 'all']));
     expect(bar['direct'], true);
@@ -214,6 +219,8 @@ void main() {
     session.recordingModel.updateStatus(true);
     await tester.pumpAndSettle();
     expect(bar['labels']['voice'], 'Voice call');
+    expect(bar['labels']['record'], 'Stop session recording');
+    expect(bar['captions']['record'], isNull);
     expect(bar['recording'], true);
     await tester.pumpWidget(const SizedBox.shrink());
     expect(bar, isEmpty);

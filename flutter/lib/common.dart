@@ -751,7 +751,7 @@ Future<void> windowOnTop(int? id) async {
   }
 }
 
-typedef DialogBuilder = CustomAlertDialog Function(
+typedef DialogBuilder = Widget Function(
     StateSetter setState, void Function([dynamic]) close, BuildContext context);
 
 class Dialog<T> {
@@ -786,6 +786,7 @@ class OverlayKeyState {
 class OverlayDialogManager {
   final Map<String, Dialog> _dialogs = {};
   bool get hasDialogs => _dialogs.isNotEmpty;
+  VoidCallback? onLoginWait;
   var _overlayKeyState = OverlayKeyState();
   int _tagCount = 0;
 

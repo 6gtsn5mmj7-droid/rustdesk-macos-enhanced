@@ -271,6 +271,14 @@ class MacDisplaySession {
   bool owns(int? id) => active && ids.contains(id);
   bool lostAll(Iterable<int?> current) => active && !current.any(owns);
 
+  // A physical monitor can return at index 0 after Screen Sharing exits.
+  // Follow only the selected leased screen, never a manual or combined view.
+  int? movedIndex(int selected, int? previousId, List<int?> displays) {
+    if (previousId == null || !owns(previousId)) return null;
+    final index = reconnectedIndex(-1, previousId, displays);
+    return index == selected ? null : index;
+  }
+
   void clear() {
     _timer?.cancel();
     _plan = null;

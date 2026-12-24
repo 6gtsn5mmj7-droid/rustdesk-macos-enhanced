@@ -943,8 +943,9 @@ class InputModel {
         isDesktop || (isWebDesktop && keyboardMode == kKeyMapMode);
     if (isMobileAndMapMode || isDesktopAndMapMode) {
       _restoreFlutterShortcutModifiers(e);
-      // Native map input is matched and tracked by Rust before forwarding.
-      if (isWeb) {
+      // With Flutter input on macOS the native grab loop is off. Keep
+      // ordinary keys too, since their real key-up may go to the local Mac.
+      if (isWeb || isMacOS) {
         _trackFlutterShortcutKey(e.physicalKey, e.logicalKey,
             down: e is KeyDownEvent || e is KeyRepeatEvent,
             up: e is KeyUpEvent,
@@ -1454,6 +1455,12 @@ class InputModel {
   }
 
   void enterOrLeave(bool enter) {
+    if (isMacOS && !enter) {
+      // Queue ordinary key-ups before releasing the modifiers and grab.
+      _localFlutterShortcuts.releaseForwardedKeys().catchError((Object error) {
+        debugPrint('Failed to release remote keys: $error');
+      });
+    }
     toReleaseKeys.release(handleKeyEvent);
     toReleaseRawKeys.release(handleRawKeyEvent);
     _pointerMovedAfterEnter = false;

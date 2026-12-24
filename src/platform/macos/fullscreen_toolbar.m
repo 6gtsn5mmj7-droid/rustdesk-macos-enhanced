@@ -234,6 +234,9 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 @property(nonatomic,weak) NSWindow *window;
 @property(nonatomic,weak) id<NSWindowDelegate> windowDelegate;
 @property(nonatomic,strong) id<RDToolbarChannel> channel;
+@property(nonatomic,strong) id<RDToolbarChannel> pointerChannel;
+@property(nonatomic,strong) NSTrackingArea *pointerArea;
+@property(nonatomic) BOOL pointerOutside;
 @property(nonatomic,strong) NSDictionary *config;
 @property(nonatomic,strong) NSToolbar *toolbar;
 @property(nonatomic,strong) NSToolbar *previous;
@@ -247,6 +250,73 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 @end
 
 @implementation RDFullscreenToolbar
+
+// In fullscreen the system menu and the revealed toolbar live in other
+// windows. A key window can therefore retain focus with no pointer over it.
+- (NSArray *)pointerLocation {
+    NSWindow *w = self.window;
+    if (!w.keyWindow || !w.visible || !NSApp.active || !w.onActiveSpace) return nil;
+    NSPoint screenPoint = NSEvent.mouseLocation;
+    if ([NSWindow windowNumberAtPoint:screenPoint belowWindowWithWindowNumber:0] != w.windowNumber) return nil;
+    if ([self overSystemBar:screenPoint]) return nil;
+    NSView *view = w.contentView;
+    NSPoint p = [view convertPoint:[w convertPointFromScreen:screenPoint] fromView:nil];
+    if (!NSPointInRect(p,view.bounds)) return nil;
+    return @[@(p.x - NSMinX(view.bounds)), @(view.flipped ? p.y - NSMinY(view.bounds)
+                                                         : NSMaxY(view.bounds) - p.y)];
+}
+
+- (BOOL)overSystemBar:(NSPoint)p {
+    if (!self.toolbar) return NO;
+    NSWindow *w = self.window;
+    NSWindow *strip = self.toolbar.items.firstObject.view.window;
+    if (strip && strip != w && strip.visible && NSPointInRect(p,strip.frame)) return YES;
+    // Release on the triggering row, before AppKit finishes the slide.
+    NSScreen *screen = w.screen;
+    return screen && p.y >= NSMaxY(screen.frame) - 1.0 / screen.backingScaleFactor;
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    if (self.pointerOutside) return;
+    self.pointerOutside = YES;
+    [self.pointerChannel invokeMethod:@"boundary" arguments:nil];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    NSArray *location = [self pointerLocation];
+    if (!location && self.pointerOutside) return;
+    self.pointerOutside = !location;
+    [self.pointerChannel invokeMethod:@"boundary" arguments:location];
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    // No global event monitor and no per-move messages to Flutter.
+    if (self.pointerOutside) {
+        if (![self overSystemBar:NSEvent.mouseLocation]) [self mouseEntered:event];
+    } else if (self.toolbar && [self overSystemBar:NSEvent.mouseLocation]) {
+        [self mouseExited:event];
+    }
+}
+
+- (void)trackPointer {
+    if (self.pointerArea) return;
+    id<RDToolbarChannel> controller = (id)self.window.contentViewController;
+    self.pointerChannel = [(Class<RDToolbarChannel>)NSClassFromString(@"FlutterMethodChannel")
+        methodChannelWithName:@"rustdesk/macos/remote-pointer"
+        binaryMessenger:[(id<RDToolbarChannel>)controller.engine binaryMessenger]];
+    __weak RDFullscreenToolbar *weakSelf = self;
+    [self.pointerChannel setMethodCallHandler:^(id<RDToolbarChannel> call, RDReply reply) {
+        if (![call.method isEqual:@"location"]) { reply(nil); return; }
+        NSArray *location = [weakSelf pointerLocation];
+        weakSelf.pointerOutside = !location;
+        reply(location);
+    }];
+    self.pointerArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingActiveInKeyWindow | NSTrackingMouseEnteredAndExited |
+                NSTrackingMouseMoved | NSTrackingInVisibleRect | NSTrackingEnabledDuringMouseDrag
+        owner:self userInfo:nil];
+    [self.window.contentView addTrackingArea:self.pointerArea];
+}
 
 // AppKit chooses fullscreen presentation before windowDidEnterFullScreen:.
 // Keep desktop_multi_window in charge of the normal window delegate calls.
@@ -304,7 +374,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     return group;
 }
 
-- (RDToolbarGroup *)monitors:(BOOL)direct picker:(BOOL)picker {
+- (NSArray *)monitorButtons:(BOOL)direct picker:(BOOL)picker {
     NSArray *screens = self.config[@"screens"];
     CGFloat layout = RDLayoutSize(screens).width;
     NSMutableArray *spec = [NSMutableArray array];
@@ -317,7 +387,31 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     } else {
         [spec addObject:@[@"select",@"",@(layout+32)]];
     }
-    return [self group:spec];
+    return spec;
+}
+
+// A caption belongs to one NSToolbarItem. In icon-only mode the same buttons
+// share an item with their neighbors. Keep the commands and hit targets intact.
+- (NSArray *)buttonsForGroup:(NSString *)key {
+    if ([key isEqual:@"rd.monitors"]) {
+        BOOL captions = self.toolbar.displayMode == NSToolbarDisplayModeIconAndLabel;
+        NSUInteger count = [self.config[@"screens"] count];
+        BOOL direct = [self.config[@"direct"] boolValue] &&
+            (captions ? count * 90 + 835 : count * 33 + 655) < NSWidth(self.window.frame);
+        return [self monitorButtons:direct picker:NO];
+    }
+    if ([key isEqual:@"rd.controls"]) {
+        return @[@[@"mobile",@"iphone",@41],@[@"control",@"bolt",@41],
+                 @[@"display",@"display",@41],@[@"keyboard",@"keyboard",@41]];
+    }
+    if ([key isEqual:@"rd.chat"]) {
+        BOOL recording = [self.config[@"recording"] boolValue];
+        return @[@[@"chat",@"phone.bubble",@41],@[@"text",@"message",@41],
+                 @[@"voice",@"phone.fill",@41],@[@"waiting",@"phone.arrow.up.right",@41],
+                 @[@"record",recording ? @"stop.circle.fill" : @"record.circle",@41]];
+    }
+    if ([key isEqual:@"rd.close"]) return @[@[@"close",@"xmark",@37]];
+    return nil;
 }
 
 // An AppKit fixed space separates native glass backgrounds. Insetting the
@@ -325,38 +419,45 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
     NSMutableArray *ids = [@[@"rd.title", NSToolbarFlexibleSpaceItemIdentifier] mutableCopy];
     if (!self.config || [self.config[@"hidden"] boolValue]) return ids;
-    if ([self.config[@"screens"] count] > 1) {
-        [ids addObjectsFromArray:@[@"rd.monitors", NSToolbarSpaceItemIdentifier]];
+    for (NSString *key in @[@"rd.monitors", @"rd.controls", @"rd.chat", @"rd.close"]) {
+        if ([key isEqual:@"rd.monitors"] && [self.config[@"screens"] count] < 2) continue;
+        if (toolbar.displayMode == NSToolbarDisplayModeIconAndLabel) {
+            for (NSArray *spec in [self buttonsForGroup:key]) {
+                if (!spec.count || !self.config[@"labels"][spec[0]]) continue;
+                if (ids.count > 2) [ids addObject:NSToolbarSpaceItemIdentifier];
+                [ids addObject:[key stringByAppendingFormat:@".%@",spec[0]]];
+            }
+        } else {
+            if (ids.count > 2) [ids addObject:NSToolbarSpaceItemIdentifier];
+            [ids addObject:key];
+        }
     }
-    [ids addObjectsFromArray:@[@"rd.controls", NSToolbarSpaceItemIdentifier,
-                              @"rd.chat", NSToolbarSpaceItemIdentifier, @"rd.close"]];
     return ids;
 }
 
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
-    return @[@"rd.title", NSToolbarFlexibleSpaceItemIdentifier, NSToolbarSpaceItemIdentifier,
-             @"rd.monitors", @"rd.controls", @"rd.chat", @"rd.close"];
+    return [self toolbarDefaultItemIdentifiers:toolbar];
 }
 
-- (NSView *)viewForGroup:(NSString *)key {
-    RDToolbarGroup *group;
-    if ([key isEqual:@"rd.monitors"]) {
-        BOOL direct = [self.config[@"direct"] boolValue] &&
-            [self.config[@"screens"] count] * 33 + 655 < NSWidth(self.window.frame);
-        group = [self monitors:direct picker:NO];
-    } else if ([key isEqual:@"rd.controls"]) {
-        group = [self group:@[@[@"mobile",@"iphone",@41],@[@"control",@"bolt",@41],
-            @[@"display",@"display",@41],@[@"keyboard",@"keyboard",@41]]];
-    } else if ([key isEqual:@"rd.chat"]) {
-        BOOL recording = [self.config[@"recording"] boolValue];
-        group = [self group:@[@[@"chat",@"phone.bubble",@41],@[@"text",@"message",@41],
-            @[@"voice",@"phone.fill",@41],@[@"waiting",@"phone.arrow.up.right",@41],
-            @[@"record",recording ? @"stop.circle.fill" : @"record.circle",@41]]];
-    } else if ([key isEqual:@"rd.close"]) {
-        group = [self group:@[@[@"close",@"xmark",@37]]];
+- (NSView *)controlsForItem:(NSToolbarItem *)item {
+    NSString *key = item.itemIdentifier;
+    NSArray *parts = [key componentsSeparatedByString:@"."];
+    NSArray *buttons;
+    if (parts.count == 3) {
+        NSString *command = parts.lastObject;
+        NSString *section = [key substringToIndex:key.length - command.length - 1];
+        for (NSArray *s in [self buttonsForGroup:section]) {
+            if (!s.count || ![s[0] isEqual:command]) continue;
+            buttons = @[@[command, s[1], @(MAX(43, [s[2] integerValue]))]];
+            break;
+        }
+        item.label = self.config[@"captions"][command] ?: self.config[@"labels"][command] ?: @"";
     } else {
-        return nil;
+        buttons = [self buttonsForGroup:key];
+        item.label = @"";
     }
+    if (!buttons) return nil;
+    RDToolbarGroup *group = [self group:buttons];
     [NSLayoutConstraint activateConstraints:@[
         [group.widthAnchor constraintEqualToConstant:NSWidth(group.frame)],
         [group.heightAnchor constraintEqualToConstant:36],
@@ -367,20 +468,20 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 - (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSString *)key
      willBeInsertedIntoToolbar:(BOOL)inserted {
     NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:key];
-    item.label = self.config[@"title"] ?: @"";
+    item.label = @"";
     item.autovalidates = NO;
     if ([key isEqual:@"rd.title"]) {
-        NSTextField *label = [NSTextField labelWithString:item.label];
+        NSTextField *label = [NSTextField labelWithString:self.config[@"title"] ?: @""];
         label.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
         label.textColor = NSColor.labelColor;
         label.lineBreakMode = NSLineBreakByTruncatingTail;
         label.maximumNumberOfLines = 1;
-        label.toolTip = item.label;
+        label.toolTip = label.stringValue;
         [label.widthAnchor constraintLessThanOrEqualToConstant:320].active = YES;
         item.view = label;
         item.visibilityPriority = NSToolbarItemVisibilityPriorityLow;
     } else {
-        item.view = [self viewForGroup:key];
+        item.view = [self controlsForItem:item];
         if (!item.view) return nil;
         item.visibilityPriority = NSToolbarItemVisibilityPriorityHigh;
     }
@@ -486,7 +587,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
             item.submenu = [self menuWithEntries:info[@"items"]];
         } else if (info[@"picker"]) {
             item.enabled = YES;
-            RDToolbarGroup *chooser = [self monitors:YES picker:YES];
+            RDToolbarGroup *chooser = [self group:[self monitorButtons:YES picker:YES]];
             NSView *pad = [[NSView alloc] initWithFrame:NSMakeRect(0,0,NSWidth(chooser.frame)+24,46)];
             [chooser setFrameOrigin:NSMakePoint(12,5)];
             [pad addSubview:chooser];
@@ -546,7 +647,22 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     }];
 }
 
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object
+                        change:(NSDictionary *)change context:(void *)context {
+    if (object == self.toolbar && [path isEqual:@"displayMode"]) {
+        // AppKit also notifies while inserting an item and reapplying the
+        // current mode. Only rebuild after an actual mode change has finished.
+        if ([change[NSKeyValueChangeOldKey] isEqual:change[NSKeyValueChangeNewKey]]) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (object == self.toolbar) [self apply];
+        });
+    } else {
+        [super observeValueForKeyPath:path ofObject:object change:change context:context];
+    }
+}
+
 - (void)detach {
+    [self.toolbar removeObserver:self forKeyPath:@"displayMode"];
     [self endTracking];
     NSWindow *window = self.window;
     if (self.toolbar && window.toolbar == self.toolbar) {
@@ -582,6 +698,8 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     self.toolbar = bar;
     window.toolbar = bar;
     bar.visible = YES;
+    [bar addObserver:self forKeyPath:@"displayMode"
+             options:NSKeyValueObservingOptionOld | NSKeyValueObservingOptionNew context:NULL];
 }
 
 - (void)apply {
@@ -591,8 +709,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     NSArray *current = [self.toolbar.items valueForKey:@"itemIdentifier"];
     if (current.count < 2 || ![current.firstObject isEqual:@"rd.title"]) return;
     NSToolbarItem *title = self.toolbar.items.firstObject;
-    title.label = self.config[@"title"] ?: @"";
-    ((NSTextField *)title.view).stringValue = title.label;
+    ((NSTextField *)title.view).stringValue = self.config[@"title"] ?: @"";
     title.view.toolTip = self.config[@"title"];
     if (![current isEqual:ids]) {
         // Keep the detached toolbar and its title in place during a tab or
@@ -606,7 +723,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     } else {
         for (NSToolbarItem *item in self.toolbar.items) {
             if ([item.view isKindOfClass:RDToolbarGroup.class]) {
-                item.view = [self viewForGroup:item.itemIdentifier];
+                item.view = [self controlsForItem:item];
             }
         }
     }
@@ -616,6 +733,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     if (!self.window) { reply(@NO); return; }
     NSDictionary *data = call.arguments;
     if ([call.method isEqual:@"prepare"]) {
+        [self trackPointer];
         if (self.window.delegate != self) {
             self.windowDelegate = self.window.delegate;
             self.window.delegate = self;

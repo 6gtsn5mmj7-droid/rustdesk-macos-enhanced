@@ -423,6 +423,8 @@ pub struct Connection<'a> {
     network_delay: u32,
     #[cfg(target_os = "macos")]
     better_display: Option<crate::platform::macos::better_display::Lease>,
+    #[cfg(target_os = "macos")]
+    display_login: crate::platform::better_display::handoff::DisplayLogin,
     lock_after_session_end: bool,
     show_remote_cursor: bool,
     // by peer
@@ -673,6 +675,8 @@ impl Connection<'_> {
             network_delay: 0,
             #[cfg(target_os = "macos")]
             better_display: None,
+            #[cfg(target_os = "macos")]
+            display_login: Default::default(),
             lock_after_session_end: false,
             show_remote_cursor: false,
             follow_remote_cursor: false,
@@ -1106,7 +1110,13 @@ impl Connection<'_> {
                         _ => {}
                     }
                 },
-                res = conn.stream.next() => {
+                res = async {
+                    #[cfg(target_os = "macos")]
+                    if let Some(frame) = conn.display_login.pending.pop_front() {
+                        return Some(Ok(frame));
+                    }
+                    conn.stream.next().await
+                } => {
                     if let Some(res) = res {
                         match res {
                             Err(err) => {
@@ -2302,13 +2312,27 @@ impl Connection<'_> {
                 #[cfg(target_os = "macos")]
                 None if conn_type == 0 => {
                     let enabled = self.peer_keyboard_enabled();
-                    crate::platform::better_display::initial_displays(
+                    use crate::platform::better_display::handoff::Stop;
+                    match self.display_login.displays(
                         &self.lr,
                         enabled,
                         &mut self.better_display,
                         &mut pi,
-                    )
-                    .await
+                        self.stream,
+                        &mut self.last_test_delay,
+                    ).await {
+                        Ok(result) => result,
+                        Err(reason) => {
+                            if reason == Stop::Manager {
+                                self.send_close_reason_no_retry("").await;
+                            }
+                            self.on_close("Display login cancelled", true).await;
+                            if reason == Stop::Peer {
+                                raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
+                            }
+                            return false;
+                        }
+                    }
                 }
                 None => super::display_service::update_get_sync_displays_on_login().await,
             };
@@ -3055,10 +3079,17 @@ impl Connection<'_> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn try_start_cm_ipc(&mut self) {
         if let Some(p) = self.start_cm_ipc_para.take() {
+            #[cfg(target_os = "macos")]
+            let manager = self.display_login.manager.clone();
             tokio::spawn(async move {
                 #[cfg(windows)]
                 let tx_from_cm_clone = p.tx_from_cm.clone();
-                if let Err(err) = start_ipc(p.rx_to_cm, p.tx_from_cm).await {
+                if let Err(err) = start_ipc(
+                    p.rx_to_cm,
+                    p.tx_from_cm,
+                    #[cfg(target_os = "macos")]
+                    manager,
+                ).await {
                     log::warn!("ipc to connection manager exit: {}", err);
                     // https://github.com/rustdesk/rustdesk-server-pro/discussions/382#discussioncomment-10525725, cm may start failed
                     #[cfg(windows)]
@@ -6769,6 +6800,7 @@ pub fn claim_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
 async fn start_ipc(
     mut rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
     tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
+    #[cfg(target_os = "macos")] manager: crate::platform::better_display::handoff::Manager,
 ) -> ResultType<()> {
     use hbb_common::anyhow::anyhow;
 
@@ -6863,6 +6895,8 @@ async fn start_ipc(
                                 })?;
                             }
                             _ => {
+                                #[cfg(target_os = "macos")]
+                                manager.observe(&data);
                                 tx_from_cm.send(data)?;
                             }
                         }

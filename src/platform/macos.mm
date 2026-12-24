@@ -5,6 +5,7 @@
 #include <Security/AuthorizationTags.h>
 
 #include <CoreGraphics/CoreGraphics.h>
+#include <dlfcn.h>
 #include <vector>
 #include <map>
 #include <set>
@@ -132,6 +133,41 @@ extern "C" bool Elevate(char* process, char** args) {
 
 extern "C" bool MacCheckAdminAuthorization() {
     return Elevate(NULL, NULL);
+}
+
+// Read-only hints for the short interval in which an exclusive Screen
+// Sharing display still owns the desktop. Only the display agent may select,
+// journal or disconnect hardware. Do not infer hardware from a missing name.
+extern "C" uint32_t MacDisplayHandoffKind(CGDirectDisplayID display) {
+    @autoreleasepool {
+        typedef CFDictionaryRef (*CopyInfo)(CGDirectDisplayID);
+        static CopyInfo copyInfo = []() -> CopyInfo {
+            void *lib = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay",
+                               RTLD_LAZY | RTLD_LOCAL);
+            return lib ? (CopyInfo)dlsym(lib, "CoreDisplay_DisplayCreateInfoDictionary") : nullptr;
+        }();
+        NSDictionary *info = copyInfo ? [(NSDictionary *)copyInfo(display) autorelease] : nil;
+        id name = info[@"DisplayProductName"];
+        NSArray *names = [name isKindOfClass:NSDictionary.class] ? [name allValues] :
+            (name ? @[name] : @[]);
+        for (id value in names) {
+            if ([value isKindOfClass:NSString.class] &&
+                [value hasPrefix:@"Ferry Virtual Display"]) return 1;
+        }
+        uint32_t vendor = CGDisplayVendorNumber(display), model = CGDisplayModelNumber(display);
+        // The Apple high-performance Screen Sharing display can outlive its
+        // localized product name during teardown. Do not match general Apple displays.
+        if (vendor == 0x6161706c && model == 0x1234 &&
+            CGDisplaySerialNumber(display) == 0x6d767300) return 1;
+        if (vendor == 0x756e6b6e && model == 0x76697274) return 0; // headless placeholder
+        if (vendor == 0xf0ed && model == 0x5244) return 3; // active RustDesk virtual display
+        if (CGDisplayIsBuiltin(display)) return 2;
+        NSNumber *isVirtual = info[@"kCGDisplayIsVirtualDevice"];
+        NSNumber *airPlay = info[@"kCGDisplayIsAirPlay"];
+        if (isVirtual && !isVirtual.boolValue && airPlay && !airPlay.boolValue &&
+            (info[@"IODisplayLocation"] || [info[@"kDisplayTransportType"] intValue] > 0)) return 2;
+        return 0;
+    }
 }
 
 // Flutter's macOS display id is the NSScreenNumber of this view's window.

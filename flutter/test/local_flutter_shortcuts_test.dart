@@ -71,6 +71,32 @@ RawKeyEvent rawP({required bool down, bool repeat = false, bool ctrl = false}) {
 }
 
 void main() {
+  test('leaving the video releases only held keys of that session, once', () async {
+    final events = <String>[];
+    final first = dispatcherFor(events.add);
+    final second = dispatcherFor(events.add);
+    for (final key in [
+      PhysicalKeyboardKey.controlLeft,
+      PhysicalKeyboardKey.arrowLeft,
+      PhysicalKeyboardKey.arrowLeft,
+      PhysicalKeyboardKey.keyX,
+    ]) {
+      first.recordForwardedKey(key,
+          down: true, release: () async => events.add(key.debugName!));
+    }
+    first.recordForwardedKey(PhysicalKeyboardKey.keyX,
+        down: false, release: () async => events.add('unexpected'));
+    second.recordForwardedKey(PhysicalKeyboardKey.arrowRight,
+        down: true, release: () async => events.add('other'));
+    final release = first.releaseForwardedKeys();
+    expect(events, [PhysicalKeyboardKey.arrowLeft.debugName]);
+    await release;
+    await first.releaseForwardedKeys();
+    expect(events, hasLength(1));
+    await second.releaseForwardedKeys();
+    expect(events.last, 'other');
+  });
+
   for (final action in [
     kShortcutActionToggleViewOnly,
     kShortcutActionToggleShowMyCursor,

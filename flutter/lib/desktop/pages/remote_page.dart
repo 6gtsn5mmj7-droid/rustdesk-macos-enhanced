@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import '../widgets/privacy_mode_notice.dart';
+import '../widgets/mac_display_wait.dart';
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
@@ -27,6 +28,7 @@ import '../widgets/remote_toolbar.dart';
 import '../widgets/kb_layout_type_chooser.dart';
 import '../widgets/tabbar_widget.dart';
 import 'macos_full_screen_focus_recovery.dart';
+import 'macos_video_region.dart';
 
 import 'package:flutter_hbb/native/custom_cursor.dart'
     if (dart.library.html) 'package:flutter_hbb/web/custom_cursor.dart';
@@ -113,6 +115,9 @@ class _RemotePageState extends State<RemotePage>
   StreamSubscription<bool>? _macOSOverlaySubscription;
   bool _macOSInputSuppressed = false;
   bool _macOSMenuTracking = false;
+  bool _macOSPointerOutside = false;
+  StreamSubscription<Offset?>? _macOSPointerSubscription;
+  StreamSubscription<bool>? _macOSRelativeSubscription;
   final _macOSFullScreenFocusRecovery = MacOSFullScreenFocusRecovery();
   bool _macOSExplicitFocusRequestPending = false;
   StreamSubscription<DesktopTabState>? _tabStateSubscription;
@@ -160,15 +165,33 @@ class _RemotePageState extends State<RemotePage>
     super.initState();
     _ffi = FFI(widget.sessionId);
     if (isMacOS) {
+      _ffi.dialogManager.onLoginWait = () {
+        if (mounted && !_ffi.closed) {
+          _ffi.ffiModel.showConnecting(_ffi.dialogManager, loggingIn: true);
+        }
+      };
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
       WidgetsBinding.instance.addObserver(this);
       _ffi.ffiModel.addListener(_onMacOSControlChanged);
       _ffi.imageModel.addListener(_paintVisibleMacOSFrame);
-      _macOSOverlaySubscription =
-          _blockableOverlayState.middleBlocked.listen((blocked) {
-        if (blocked && mounted) _syncMacOSKeyboardGrab();
+      _macOSPointerSubscription = MacWindowPointer.listen(_onMacOSPointer);
+      _macOSRelativeSubscription =
+          _ffi.inputModel.relativeMouseMode.listen((locked) {
+        if (!mounted || !_isSelectedTab) return;
+        if (locked) {
+          _macOSFullScreenFocusRecovery.cancel();
+          if (_isMacOSKeyboardContextActive &&
+              _blockableOverlayState.middleBlocked.isFalse) {
+            _macOSLocalFocusLost = false;
+          }
+        } else {
+          _cursorOverImage.value = false;
+          _queueMacOSKeyboardAfterFullScreen(allowHiddenLifecycle: true);
+        }
+        _syncMacOSKeyboardGrab(allowInactiveLifecycle: locked);
       });
+      _listenToMacOSOverlay();
       _tabStateSubscription =
           widget.tabController?.state.listen(_onMacOSTabStateChanged);
     }
@@ -206,8 +229,12 @@ class _RemotePageState extends State<RemotePage>
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
-      _ffi.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      if (!mounted ||
+          _ffi.closed ||
+          (isMacOS && (_ffi.dialogManager.hasDialogs || _ffi.ffiModel.pi.isSet.value))) {
+        return;
+      }
+      _ffi.ffiModel.showConnecting(_ffi.dialogManager);
     });
     WakelockManager.enable(_uniqueKey);
 
@@ -312,6 +339,19 @@ class _RemotePageState extends State<RemotePage>
     return stateGlobal.isFocused.value && !_isWindowBlur && _isSelectedTab;
   }
 
+  void _listenToMacOSOverlay() {
+    _macOSOverlaySubscription?.cancel();
+    _macOSOverlaySubscription =
+        _blockableOverlayState.middleBlocked.listen((blocked) {
+      if (!mounted || !_isSelectedTab) return;
+      if (blocked) {
+        _syncMacOSKeyboardGrab();
+      } else {
+        _queueMacOSKeyboardAfterFullScreen(allowHiddenLifecycle: true);
+      }
+    });
+  }
+
   bool get _remoteSurfaceMayTakeFocus {
     final focus = FocusManager.instance.primaryFocus;
     return focus == null ||
@@ -358,6 +398,7 @@ class _RemotePageState extends State<RemotePage>
   void _onMacOSTabStateChanged(DesktopTabState _) {
     if (!_isSelectedTab) {
       _macOSFullScreenFocusRecovery.cancel();
+      _cursorOverImage.value = false;
       _syncMacOSKeyboardGrab();
       return;
     }
@@ -366,7 +407,7 @@ class _RemotePageState extends State<RemotePage>
     scheduleMicrotask(() {
       if (mounted) {
         _refreshMacOSVideoIfNeeded();
-        _syncMacOSKeyboardGrab(reassert: true);
+        _queueMacOSKeyboardAfterFullScreen(allowHiddenLifecycle: true);
       }
     });
   }
@@ -402,6 +443,21 @@ class _RemotePageState extends State<RemotePage>
     }
   }
 
+  void _onMacOSPointer(Offset? point) {
+    if (!mounted || !_isSelectedTab || _ffi.inputModel.relativeMouseMode.value) {
+      return;
+    }
+    _macOSFullScreenFocusRecovery.cancel();
+    _macOSPointerOutside = point == null;
+    final inside = point != null && MacVideoRegion.contains(context, _ffi, point);
+    _cursorOverImage.value = inside;
+    if (inside && _remoteSurfaceMayTakeFocus) {
+      _macOSLocalFocusLost = false;
+      stateGlobal.getInputSource(force: true);
+    }
+    _syncMacOSKeyboardGrab(allowInactiveLifecycle: true);
+  }
+
   // 1. Sync the keyboard grab state with the current context.
   // 2. Call enterOrLeave() to update the input state in the FFI layer.
   // 3. Request or unfocus the raw key focus node based on the current context.
@@ -417,16 +473,14 @@ class _RemotePageState extends State<RemotePage>
     final lifecycleAllowsInput = allowInactiveLifecycle ||
         _macOSLifecycleState == null ||
         _macOSLifecycleState == AppLifecycleState.resumed;
-    // A controllable Mac session keeps remote shortcuts while its surface has
-    // focus, including when the pointer leaves the image for the toolbar.
+    // The key window may remain focused on the local menu bar, tab strip,
+    // desktop, or another display. Only a hit on video owns remote input.
     final shouldFocus = lifecycleAllowsInput &&
         _isMacOSKeyboardContextActive &&
         !_macOSInputSuppressed &&
         _blockableOverlayState.middleBlocked.isFalse &&
-        (_cursorOverImage.value ||
-            (_macOSControlsPeer &&
-                !_ffi.inputModel.relativeMouseMode.value &&
-                _remoteSurfaceMayTakeFocus)) &&
+        (_ffi.inputModel.relativeMouseMode.value ||
+            (_cursorOverImage.value && !_macOSPointerOutside)) &&
         !_macOSLocalFocusLost;
     final hasFocus = _rawKeyFocusNode.hasPrimaryFocus;
     final shouldActivateInput = shouldFocus && hasFocus && !_macOSMenuTracking;
@@ -448,10 +502,10 @@ class _RemotePageState extends State<RemotePage>
     }
   }
 
-  void _restoreMacOSKeyboardAfterFullScreen({
+  Future<void> _restoreMacOSKeyboardAfterFullScreen({
     required int generation,
     bool allowHiddenLifecycle = false,
-  }) {
+  }) async {
     // Fullscreen callbacks preserve recovery while hidden. Native window focus
     // may bypass a stale hidden lifecycle for the newly visible Space.
     if (!_macOSFullScreenFocusRecovery.isCurrent(generation) ||
@@ -459,30 +513,32 @@ class _RemotePageState extends State<RemotePage>
             _macOSLifecycleState == AppLifecycleState.hidden)) {
       return;
     }
-    final contextActive =
-        stateGlobal.isFocused.value && !_isWindowBlur && _isSelectedTab;
-    // macOS can focus a fullscreen Space without sending PointerEnter. Native
-    // window focus is authoritative here; a later blur cancels this generation
-    // before an off-screen window can restore input.
-    final shouldInferPointerInside = !_cursorOverImage.value &&
-        allowHiddenLifecycle &&
-        stateGlobal.fullscreen.isTrue &&
-        contextActive;
-    final canRestore = contextActive &&
-        (!_macOSControlsPeer || _remoteSurfaceMayTakeFocus) &&
-        _blockableOverlayState.middleBlocked.isFalse &&
-        (_cursorOverImage.value || shouldInferPointerInside);
-    if (!_macOSFullScreenFocusRecovery.consume(generation)) return;
-    if (!canRestore) {
-      // Consuming recovery here requires a later pointer/window/tab event.
+    if (!_isMacOSKeyboardContextActive || _ffi.inputModel.relativeMouseMode.value) {
       return;
     }
-    if (shouldInferPointerInside) {
-      _cursorOverImage.value = true;
+    // Switching Spaces can leave the mouse stationary and skip PointerEnter.
+    // Query this window, then hit-test the actual selected tab at that point.
+    Offset? point;
+    var supported = true;
+    try {
+      point = await MacWindowPointer.current();
+    } on MissingPluginException {
+      supported = false;
+    } on PlatformException catch (e) {
+      supported = false;
+      debugPrint('Cannot locate pointer in remote window: $e');
     }
-    _macOSLocalFocusLost = false;
-    stateGlobal.getInputSource(force: true);
-    _syncMacOSKeyboardGrab(reassert: true, allowInactiveLifecycle: true);
+    if (!mounted || !_macOSFullScreenFocusRecovery.consume(generation) ||
+        !_isMacOSKeyboardContextActive || _ffi.inputModel.relativeMouseMode.value) {
+      return;
+    }
+    if (supported) {
+      _onMacOSPointer(point);
+    } else {
+      // A host without the channel can still use real Flutter enter/exit.
+      _macOSPointerOutside = false;
+      _syncMacOSKeyboardGrab(allowInactiveLifecycle: true);
+    }
   }
 
   void _scheduleMacOSKeyboardAfterFullScreen({
@@ -501,7 +557,13 @@ class _RemotePageState extends State<RemotePage>
         }
       });
     });
-    WidgetsBinding.instance.ensureVisualUpdate();
+    final binding = WidgetsBinding.instance;
+    if (allowHiddenLifecycle && _isMacOSKeyboardContextActive &&
+        !binding.framesEnabled && binding.lifecycleState == AppLifecycleState.hidden) {
+      binding.scheduleForcedFrame();
+    } else {
+      binding.ensureVisualUpdate();
+    }
   }
 
   void _queueMacOSKeyboardAfterFullScreen({
@@ -529,10 +591,15 @@ class _RemotePageState extends State<RemotePage>
     }
     if (state == AppLifecycleState.resumed) {
       _refreshMacOSVideoIfNeeded();
-      _syncMacOSKeyboardGrab(reassert: true);
+      if (_ffi.inputModel.relativeMouseMode.value) {
+        _syncMacOSKeyboardGrab(reassert: true);
+      } else if (_isMacOSKeyboardContextActive) {
+        _queueMacOSKeyboardAfterFullScreen();
+      }
     } else if (_macOSInputActive) {
       _ffi.inputModel.enterOrLeave(false);
       _macOSInputActive = false;
+      _cursorOverImage.value = false;
     }
 
     final generation = _macOSFullScreenFocusRecovery.pendingGeneration;
@@ -561,6 +628,7 @@ class _RemotePageState extends State<RemotePage>
       // A blur or Space switch may not emit PointerExit, so cursor state alone
       // cannot prevent the old remote surface from reclaiming the keyboard.
       _macOSLocalFocusLost = true;
+      _cursorOverImage.value = false;
     }
     if (isWindows) {
       // unfocus the primary-focus when the whole window is lost focus,
@@ -598,8 +666,7 @@ class _RemotePageState extends State<RemotePage>
     // pending recovery is cancelled before native input can reactivate.
     // Regression: switch directly between fullscreen remote Spaces without
     // moving or clicking; only the newly focused session may receive input.
-    if (isMacOS &&
-        stateGlobal.fullscreen.isTrue &&
+    if (isMacOS && _isSelectedTab &&
         !_ffi.inputModel.relativeMouseMode.value) {
       // Native window focus is authoritative when a secondary engine retains a
       // stale hidden lifecycle state after its fullscreen Space becomes visible.
@@ -733,6 +800,9 @@ class _RemotePageState extends State<RemotePage>
         _releaseMacOSRemoteInput();
       }
       _macOSOverlaySubscription?.cancel();
+      _macOSPointerSubscription?.cancel();
+      _ffi.dialogManager.onLoginWait = null;
+      _macOSRelativeSubscription?.cancel();
       _ffi.ffiModel.removeListener(_onMacOSControlChanged);
       _ffi.imageModel.removeListener(_paintVisibleMacOSFrame);
       _tabStateSubscription?.cancel();
@@ -833,6 +903,7 @@ class _RemotePageState extends State<RemotePage>
               color: kColorCanvas,
               child: RawKeyFocusScope(
                   focusNode: _rawKeyFocusNode,
+                  acceptsKeyEvent: isMacOS ? () => _macOSInputActive : null,
                   onFocusChange: (bool imageFocused) {
                     debugPrint(
                         "onFocusChange(window active:${!_isWindowBlur}) $imageFocused");
@@ -877,6 +948,18 @@ class _RemotePageState extends State<RemotePage>
                             ));
                       }
                     }(),
+              if (isMacOS)
+                Positioned.fill(
+                  child: ValueListenableBuilder<Size?>(
+                    valueListenable: _ffi.ffiModel.macResize.visible,
+                    builder: (context, size, _) => size == null
+                        ? const SizedBox.shrink()
+                        : MacDisplayWait.resizing(
+                            size: size,
+                            status: translate('Adjusting display size'),
+                          ),
+                  ),
+                ),
               if (isMacOS)
                 Obx(() {
                   final notice = _ffi.ffiModel.privacyNotice.value;
@@ -926,6 +1009,7 @@ class _RemotePageState extends State<RemotePage>
             // Recreate the block state to refresh the state.
             _blockableOverlayState = BlockableOverlayState();
             _blockableOverlayState.applyFfi(_ffi);
+            if (isMacOS) _listenToMacOSOverlay();
           }
           // Block the whole `bodyWidget()` when dialog shows.
           return BlockableOverlay(
@@ -973,6 +1057,13 @@ class _RemotePageState extends State<RemotePage>
 
     // See [onWindowBlur].
     if (isMacOS) {
+      if (_macOSPointerOutside) {
+        // AppKit can cover the view while Flutter still reports a synthetic
+        // enter. Verify the actual window before rearming system shortcuts.
+        _queueMacOSKeyboardAfterFullScreen(allowHiddenLifecycle: true);
+        return;
+      }
+      _macOSFullScreenFocusRecovery.cancel();
       _macOSLocalFocusLost = false;
       stateGlobal.getInputSource(force: true);
       _syncMacOSKeyboardGrab(reassert: true, allowInactiveLifecycle: true);
@@ -1012,6 +1103,7 @@ class _RemotePageState extends State<RemotePage>
 
     // See [onWindowBlur].
     if (isMacOS) {
+      _macOSFullScreenFocusRecovery.cancel();
       _syncMacOSKeyboardGrab();
     } else if (!isWindows) {
       _ffi.inputModel.enterOrLeave(false);
@@ -1052,6 +1144,8 @@ class _RemotePageState extends State<RemotePage>
           // Regions without matching enter/exit callbacks cannot safely own
           // keyboard state.
           if (onEnter == null || onExit == null) return;
+          _macOSFullScreenFocusRecovery.cancel();
+          _macOSPointerOutside = false;
           if (!stateGlobal.isFocused.value) {
             stateGlobal.isFocused.value = true;
           }
@@ -1300,7 +1394,7 @@ class _ImagePaintState extends State<ImagePaint> {
           child: mouseRegion(
             child: Obx(() => _buildCrossScrollbarFromLayout(
                   context,
-                  _buildListener(paintWidget),
+                  _buildListener(paintWidget, Offset.zero),
                   c.size,
                   paintSize,
                   c.scrollHorizontal,
@@ -1321,7 +1415,7 @@ class _ImagePaintState extends State<ImagePaint> {
                     c.size,
                     isViewOriginal())
                 : _buildScrollAutoNonTextureRender(m, c, s);
-        return mouseRegion(child: _buildListener(paintWidget));
+        return mouseRegion(child: _buildListener(paintWidget, Offset(c.x, c.y)));
       } else {
         return Container();
       }
@@ -1580,12 +1674,26 @@ class _ImagePaintState extends State<ImagePaint> {
     );
   }
 
-  Widget _buildListener(Widget child) {
-    if (listenerBuilder != null) {
-      return listenerBuilder!(child);
-    } else {
-      return child;
+  Widget _buildListener(Widget child, Offset offset) {
+    if (listenerBuilder == null) return child;
+    final listener = listenerBuilder!(child);
+    if (!isMacOS) return listener;
+    final peer = widget.ffi.ffiModel;
+    final bounds = peer.rect;
+    final scale = widget.ffi.canvasModel.scale;
+    final images = <Rect>[];
+    if (bounds != null) {
+      for (final d in peer.pi.getCurDisplays()) {
+        final factor = peer.pi.useLogicalDisplaySize ? scale / d.scale : scale;
+        images.add(Rect.fromLTWH(
+          (d.x - bounds.left) * scale + offset.dx,
+          (d.y - bounds.top) * scale + offset.dy,
+          d.width * factor,
+          d.height * factor,
+        ));
+      }
     }
+    return MacVideoRegion(session: widget.ffi, images: images, child: listener);
   }
 }
 

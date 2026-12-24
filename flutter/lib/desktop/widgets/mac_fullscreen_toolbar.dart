@@ -183,7 +183,7 @@ class _MacFullscreenToolbarState extends State<MacFullscreenToolbar> {
       if (connected == VoiceCallStatus.connected)
         'voice': translate('Voice call'),
       if (connected == VoiceCallStatus.waitingForResponse)
-        'waiting': translate('Waiting'),
+        'waiting': translate('Cancel call'),
       if (_canRecord)
         'record': translate(
           ffi.recordingModel.start
@@ -212,8 +212,17 @@ class _MacFullscreenToolbarState extends State<MacFullscreenToolbar> {
           ? _alias
           : pi.hostname.isNotEmpty
               ? pi.hostname
-              : id,
+              : translate('Remote desktop'),
       'labels': labels,
+      // AppKit's captions share space with the session name. Keep the
+      // detailed action and display count in the tooltip.
+      'captions': {
+        'display': translate('Display'),
+        'keyboard': translate('Keyboard'),
+        if (labels.containsKey('cycle')) 'cycle': translate('Switch display'),
+        if (labels.containsKey('record') && !ffi.recordingModel.start)
+          'record': translate('Recording'),
+      },
       'blocked': widget.blocked,
       'permissions': Map.of(model.permissions),
       'viewOnly': model.viewOnly,
@@ -745,6 +754,7 @@ class _MacFullscreenToolbarState extends State<MacFullscreenToolbar> {
         custom ? _kCustomResolutionValue : '${width}x$height',
       );
       model.rememberMacDisplay(index, width: width, height: height);
+      model.beginMacResize(index, width, height);
       bind.sessionChangeResolution(
         sessionId: ffi.sessionId,
         display: index,

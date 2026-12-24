@@ -2420,6 +2420,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
       return;
     }
     ffiModel.rememberMacDisplay(pi.currentDisplay, width: w, height: h);
+    if (isMacOS) ffiModel.beginMacResize(pi.currentDisplay, w, h);
     await bind.sessionChangeResolution(
       sessionId: ffi.sessionId,
       display: pi.currentDisplay,

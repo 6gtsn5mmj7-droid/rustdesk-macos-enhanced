@@ -1019,8 +1019,7 @@ _connectDialog(
             'Please wait for the remote side to accept your session request...',
             dialogManager);
       } else {
-        dialogManager.showLoading(translate('Logging in...'),
-            onCancel: closeConnection);
+        _showLoginWait(dialogManager);
       }
     }
 
@@ -2358,6 +2357,15 @@ void change2fa({Function()? callback}) async {
   });
 }
 
+void _showLoginWait(OverlayDialogManager dialogs) {
+  final custom = dialogs.onLoginWait;
+  if (custom != null) {
+    custom();
+  } else {
+    dialogs.showLoading(translate('Logging in...'), onCancel: closeConnection);
+  }
+}
+
 void enter2FaDialog(
     SessionID sessionId, OverlayDialogManager dialogManager) async {
   final controller = TextEditingController();
@@ -2374,8 +2382,7 @@ void enter2FaDialog(
     submit() {
       gFFI.send2FA(sessionId, controller.text.trim(), trustThisDevice.value);
       close();
-      dialogManager.showLoading(translate('Logging in...'),
-          onCancel: closeConnection);
+      _showLoginWait(dialogManager);
     }
 
     late Dialog2FaField codeField;

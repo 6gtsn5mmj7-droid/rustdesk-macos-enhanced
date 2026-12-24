@@ -1,8 +1,9 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/models/model.dart'
-    show FFI, FfiModel, CanvasModel, CursorModel, ImageModel;
+    show FFI, FfiModel, CanvasModel, CursorModel, ImageModel, ConnType;
 import 'package:flutter_hbb/models/input_model.dart' show InputModel;
 import 'package:flutter_hbb/models/platform_model.dart' show platformFFI;
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
@@ -16,6 +17,17 @@ const area = Size(1728, 1080);
 
 class _Frames extends Fake implements RustdeskImpl {
   final sizes = <int, Size>{};
+  final switched = <List<int>>[];
+
+  @override
+  Future<void> sessionSwitchDisplay({
+    required bool isDesktop,
+    required UuidValue sessionId,
+    required Int32List value,
+    dynamic hint,
+  }) async {
+    switched.add(value.toList());
+  }
 
   @override
   Future<void> sessionSetSize(
@@ -33,6 +45,8 @@ class _Canvas extends Fake implements CanvasModel {
   void resetOffset() {}
   @override
   Future<void> updateViewStyle({refreshMousePos = true, notify = true}) async {}
+  @override
+  Future<void> tryUpdateScrollStyle(Duration duration, String? style) async {}
 }
 
 class _Input extends Fake implements InputModel {
@@ -41,6 +55,12 @@ class _Input extends Fake implements InputModel {
 }
 
 class _Window extends Fake implements FFI {
+  @override
+  String get id => 'fixture';
+  @override
+  ConnType get connType => ConnType.defaultConn;
+  @override
+  late final ffiModel = FfiModel(WeakReference(this));
   @override
   late final cursorModel = CursorModel(WeakReference(this));
   @override
@@ -52,6 +72,59 @@ class _Window extends Fake implements FFI {
 }
 
 void main() {
+  test('list reorder updates the stream, canvas and transferred tab together',
+      () async {
+    final frames = _Frames();
+    platformFFI.setBindingForTesting(frames);
+    final window = _Window();
+    final model = window.ffiModel;
+    const virtual = {
+      'mac_display_id': 41, 'width': 3456, 'height': 2168, 'scaled_width': 1728,
+    };
+    const physical = {
+      'mac_display_id': 7, 'width': 5120, 'height': 2880, 'scaled_width': 2560,
+    };
+    model.pi.platform = 'Mac OS';
+    model.pi.displays.add(model.evtToDisplay(virtual));
+    model.macDisplays.start({
+      'mac_display_status': 'dynamic',
+      'mac_display_ids': '[41]',
+    }, '', null, null);
+    model.lastUserDisplay = 0;
+    final returned = {'displays': jsonEncode([physical, virtual])};
+    await model.handleSyncPeerInfo(returned, window.sessionId, window.id);
+    expect(model.pi.currentDisplay, 1);
+    expect(model.cachedPeerData.peerInfo['current_display'], '1');
+    expect(model.lastUserDisplay, 1);
+    expect(model.rect?.size, const Size(3456, 2168));
+    await model.handleSyncPeerInfo(returned, window.sessionId, window.id);
+    expect(frames.switched, [[1]]);
+    await model.handleSyncPeerInfo(
+        {'displays': jsonEncode([virtual])}, window.sessionId, window.id);
+    expect(frames.switched, [[1], [0]]);
+    expect(model.pi.currentDisplay, 0);
+    expect(model.macDisplays.active, isTrue);
+    model.clear();
+  }, skip: !isMacOS);
+
+  test('a returning physical display cannot displace the selected lease', () {
+    final session = MacDisplaySession();
+    session.start({
+      'mac_display_status': 'dynamic',
+      'mac_display_ids': '[41,42]',
+    }, '', null, null);
+    expect(session.movedIndex(0, 41, [7, 41, 42]), 1);
+    expect(session.movedIndex(1, 42, [7, 41, 42]), 2);
+    expect(session.movedIndex(2, 42, [42, 41]), 0);
+    expect(session.movedIndex(0, 41, [41, 42]), isNull);
+    expect(session.movedIndex(0, 7, [41, 7]), isNull);
+    expect(session.movedIndex(kAllDisplayValue, null, [7, 41, 42]), isNull);
+    expect(session.movedIndex(0, 41, [7, 41, 41]), isNull);
+    expect(session.movedIndex(0, 41, [7, 42]), isNull);
+    session.clear();
+    expect(session.movedIndex(0, 41, [7, 41]), isNull);
+  });
+
   test('login uses the same display key for relay and server aliases', () {
     expect(macDisplayPeerId('123/r@host?key=example'), '123@host');
     expect(macDisplayPeerId(r'123\r'), '123');

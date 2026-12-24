@@ -1,4 +1,6 @@
 //! One private local socket per authorized desktop connection. EOF also releases the lease.
+pub(crate) mod handoff;
+
 use base::message_proto::{
     option_message::BoolOption, DisplayInfo, LoginRequest, Message, Misc, PeerInfo,
 };
@@ -562,7 +564,7 @@ mod tests {
 
     use hbb_common::tokio;
 
-    const DYNAMIC: &str = r#"{"mode":"dynamic","vertical":false,"disconnect":true,"hdr":false,"screens":[{"width":1728,"height":1080,"retina":true,"hz":60}]}"#;
+    pub(super) const DYNAMIC: &str = r#"{"mode":"dynamic","vertical":false,"disconnect":true,"hdr":false,"screens":[{"width":1728,"height":1080,"retina":true,"hz":60}]}"#;
 
     #[cfg(feature = "flutter")]
     #[test]
