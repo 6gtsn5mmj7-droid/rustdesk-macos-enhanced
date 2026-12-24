@@ -26,15 +26,7 @@ class MacResizeLayer extends StatefulWidget {
 
 class _MacResizeLayerState extends State<MacResizeLayer>
     with TickerProviderStateMixin, WidgetsBindingObserver {
-  late final _zoom = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 360),
-    reverseDuration: const Duration(milliseconds: 480),
-  );
-  late final _glow = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 3400),
-  );
+  late final AnimationController _zoom, _glow;
   ui.Image? _still;
   Size? _target;
   bool _reduced = false;
@@ -44,6 +36,16 @@ class _MacResizeLayerState extends State<MacResizeLayer>
   @override
   void initState() {
     super.initState();
+    // Switching tabs can dispose this layer before the first resize.
+    _zoom = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 360),
+      reverseDuration: const Duration(milliseconds: 480),
+    );
+    _glow = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 3400),
+    );
     WidgetsBinding.instance.addObserver(this);
     widget.target.addListener(_changed);
   }

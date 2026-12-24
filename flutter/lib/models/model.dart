@@ -1327,7 +1327,7 @@ class FfiModel with ChangeNotifier {
   bool get _useMacWait =>
       isMacOS && parent.target?.connType == ConnType.defaultConn;
 
-  String _macWaitTitle() {
+  String macSessionTitle() {
     // A connection string may contain routing and authentication options.
     // Use only the separately stored alias or hostname as the display name.
     final peer = macDisplayPeerId(parent.target!.id);
@@ -1355,7 +1355,7 @@ class FfiModel with ChangeNotifier {
       return;
     }
     macResize.clear();
-    dialogs.macConnection.begin(_macWaitTitle(), loggingIn: loggingIn);
+    dialogs.macConnection.begin(macSessionTitle(), loggingIn: loggingIn);
   }
 
   Future<void> showRelayHintDialog(
@@ -1427,7 +1427,7 @@ class FfiModel with ChangeNotifier {
       waitForImageTimer?.cancel();
       // PeerInfo can still be loading options when the wait event arrives.
       final status = cachedPeerData.peerInfo['mac_display_status']?.toString() ?? '';
-      dialogManager.macConnection.waitingForImage(_macWaitTitle(),
+      dialogManager.macConnection.waitingForImage(macSessionTitle(),
           fallback: macDisplayNotice(status) != null);
     } else {
       dialogManager.show(

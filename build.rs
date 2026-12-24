@@ -33,6 +33,7 @@ fn build_mac() {
             .file(toolbar)
             .compile("mac_fullscreen_toolbar");
         println!("cargo:rerun-if-changed={toolbar}");
+        println!("cargo:rerun-if-changed=src/platform/macos/window_toolbar.inc");
         b.file(shortcuts).file(left_modifiers);
         println!("cargo:rerun-if-changed={}", left_modifiers);
         println!("cargo:rerun-if-changed={}", shortcuts);

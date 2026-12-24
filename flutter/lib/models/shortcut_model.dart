@@ -460,7 +460,10 @@ void registerSessionShortcutActions(
       toolbarState.switchHide(sessionId);
     });
     ffi.shortcutModel.register(kShortcutActionPinToolbar, () {
-      if (isMacOS && stateGlobal.fullscreen.value) return;
+      if (isMacOS &&
+          (stateGlobal.fullscreen.value || stateGlobal.hasMacWindowBar)) {
+        return;
+      }
       toolbarState.switchPin();
     });
   }

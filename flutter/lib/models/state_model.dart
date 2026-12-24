@@ -40,7 +40,12 @@ class StateGlobal {
   int get windowId => _windowId;
   RxBool get fullscreen => _fullscreen;
   bool get isMinimized => _isMinimized;
-  double get tabBarHeight => fullscreen.isTrue ? 0 : kDesktopRemoteTabBarHeight;
+  // Only the remote Mac engine receives an inset from NSWindow.contentLayoutRect.
+  final macWindowBarHeight = 0.0.obs;
+  bool get hasMacWindowBar => macWindowBarHeight.value > 0;
+  double get windowTabBarHeight =>
+      hasMacWindowBar ? macWindowBarHeight.value : kDesktopRemoteTabBarHeight;
+  double get tabBarHeight => fullscreen.isTrue ? 0 : windowTabBarHeight;
   RxBool get showTabBar => _showTabBar;
   RxDouble get resizeEdgeSize => _resizeEdgeSize;
   RxDouble get windowBorderWidth => _windowBorderWidth;

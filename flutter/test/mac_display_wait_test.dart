@@ -9,6 +9,17 @@ void main() {
   const current = Size(1440, 900);
   const target = Size(1728, 1084);
 
+  testWidgets('leaving a ready tab disposes idle connection and resize layers',
+      (tester) async {
+    final size = ValueNotifier<Size?>(null);
+    await tester.pumpWidget(MaterialApp(home: Stack(children: [
+      const MacWaitFade(),
+      MacResizeLayer(target: size, capture: () async => null, label: 'Resize'),
+    ])));
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
       'an early HDR frame requests one refresh when metadata catches up',
       (tester) async {

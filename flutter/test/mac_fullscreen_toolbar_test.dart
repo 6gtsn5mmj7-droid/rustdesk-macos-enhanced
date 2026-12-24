@@ -4,7 +4,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' show OverlayDialogManager, SessionID;
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/pages/remote_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
+import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/input_model.dart';
@@ -20,6 +22,10 @@ import 'package:uuid/uuid.dart';
 class _Core extends Fake implements RustdeskImpl {
   int requests = 0;
   bool direct = true;
+  @override
+  bool isIncomingOnly({dynamic hint}) => false;
+  @override
+  bool isOutgoingOnly({dynamic hint}) => false;
   @override
   String translate(
           {required String name, required String locale, dynamic hint}) =>
@@ -135,6 +141,7 @@ void main() {
     session.recordingModel.dispose();
     session.chatModel.dispose();
     stateGlobal.fullscreen.value = false;
+    stateGlobal.macWindowBarHeight.value = 0;
   });
 
   Future<void> show(WidgetTester tester, {bool blocked = false}) async {
@@ -246,6 +253,94 @@ void main() {
     await show(tester, blocked: true);
     expect(await native('menu', {'command': 'chat'}), isNull);
     expect(tracking, [true, false]);
+  });
+
+  testWidgets(
+      'window title keeps the connection type out of the name and uses the native inset',
+      (tester) async {
+    const tabs = MethodChannel('rustdesk/macos/window-tabs');
+    Map info = {};
+    messenger.setMockMethodCallHandler(tabs, (message) async {
+      if (message.method == 'attach') return 52;
+      if (message.method == 'tabs') info = message.arguments as Map;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(tabs, null));
+    stateGlobal.fullscreen.value = false;
+    expect(await MacWindowTabs.prepare(), isTrue);
+    expect(stateGlobal.tabBarHeight, 52);
+    final controller =
+        DesktopTabController(tabType: DesktopTabType.remoteScreen);
+    ConnectionTypeState.init(session.id);
+    addTearDown(() => ConnectionTypeState.delete(session.id));
+    controller.state.value.tabs.add(TabInfo(
+      key: session.id,
+      label: session.id,
+      selectedIcon: Icons.computer,
+      unselectedIcon: Icons.computer,
+      page: RemotePage(id: session.id, toolbarState: state),
+    ));
+    await tester.pumpWidget(
+        MaterialApp(home: MacWindowTabs(controller: controller, ffi: session)));
+    await tester.pumpAndSettle();
+    Map title() => (info['tabs'] as List).single as Map;
+    expect(title()['name'], 'TS Mac Mini');
+    expect(title().containsKey('secure'), isFalse);
+    session.ffiModel.setConnectionType(session.id, false, true, 'TCP');
+    FingerprintState.find(session.id).value = 'fingerprint';
+    await tester.pumpAndSettle();
+    expect(title()['name'], 'TS Mac Mini');
+    expect(title()['secure'], isFalse);
+    expect(title()['route'], 'Direct and unencrypted connection (TCP)');
+    expect(title()['fingerprint'], 'fingerprint');
+    await messenger.handlePlatformMessage(tabs.name,
+        tabs.codec.encodeMethodCall(const MethodCall('inset', 66)), null);
+    expect(stateGlobal.tabBarHeight, 66);
+    stateGlobal.fullscreen.value = true;
+    expect(stateGlobal.tabBarHeight, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+      'overflow retains chat actions and ignores stale session commands',
+      (tester) async {
+    stateGlobal.fullscreen.value = false;
+    stateGlobal.macWindowBarHeight.value = 52;
+    await show(tester);
+    expect(find.byType(RemoteToolbar), findsNothing);
+    final menu = await native('menu', {
+      'command': 'more',
+      'overflow': ['chat', 'record']
+    }) as List;
+    final call = menu.first['items'].last['index'];
+    await native('action', {'index': call, 'owner': -1});
+    expect(core.requests, 0);
+    await native('action', {'index': call});
+    expect(core.requests, 1);
+    await native('dismiss', {});
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('closing a later background tab preserves the active device',
+      (tester) async {
+    stateGlobal.macWindowBarHeight.value = 52;
+    final controller =
+        DesktopTabController(tabType: DesktopTabType.remoteScreen);
+    controller.state.value.tabs.addAll([
+      for (final key in ['a', 'b', 'c'])
+        TabInfo(
+            key: key,
+            label: key,
+            selectedIcon: Icons.computer,
+            unselectedIcon: Icons.computer,
+            page: const SizedBox.shrink()),
+    ]);
+    controller.state.value.selected = 1;
+    controller.remove(2);
+    expect(controller.state.value.selectedTabInfo.key, 'b');
+    controller.remove(0);
+    expect(controller.state.value.selectedTabInfo.key, 'b');
+    await tester.pump(const Duration(milliseconds: 200));
   });
 
   testWidgets('the Windows input action has a label in both states',

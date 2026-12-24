@@ -115,6 +115,7 @@ class RemoteWindowCoords {
   CanvasCoords canvas;
   CursorCoords cursor;
   Rect remoteRect;
+  double? topToEdge;
   Offset relativeOffset = Offset.zero;
 
   Map<String, dynamic> toJson() {
@@ -122,6 +123,7 @@ class RemoteWindowCoords {
       'canvas': canvas.toJson(),
       'cursor': cursor.toJson(),
       'windowRect': rectToJson(windowRect),
+      if (stateGlobal.hasMacWindowBar) 'topToEdge': CanvasModel.topToEdge,
       'remoteRect': rectToJson(remoteRect),
     };
   }
@@ -146,6 +148,7 @@ class RemoteWindowCoords {
 
   RemoteWindowCoords.fromJson(Map<String, dynamic> json)
       : windowRect = rectFromJson(json['windowRect']),
+        topToEdge = (json['topToEdge'] as num?)?.toDouble(),
         canvas = CanvasCoords.fromJson(json['canvas']),
         cursor = CursorCoords.fromJson(json['cursor']),
         remoteRect = rectFromJson(json['remoteRect']);
@@ -2268,6 +2271,7 @@ class InputModel {
     CanvasCoords canvas =
         CanvasCoords.fromCanvasModel(parent.target!.canvasModel);
     Rect? rect = ffiModel.rect;
+    var top = CanvasModel.topToEdge;
 
     if (isMove) {
       if (_remoteWindowCoords.isNotEmpty &&
@@ -2279,6 +2283,8 @@ class InputModel {
           isMove = false;
           canvas = coords.canvas;
           rect = coords.remoteRect;
+          // The other Mac window can have a different toolbar display mode.
+          top = coords.topToEdge ?? top;
           x -= isWindows
               ? coords.relativeOffset.dx / devicePixelRatio
               : coords.relativeOffset.dx;
@@ -2289,7 +2295,7 @@ class InputModel {
       }
     }
 
-    y -= CanvasModel.topToEdge;
+    y -= top;
     x -= CanvasModel.leftToEdge;
     if (isMove) {
       final canvasModel = parent.target!.canvasModel;

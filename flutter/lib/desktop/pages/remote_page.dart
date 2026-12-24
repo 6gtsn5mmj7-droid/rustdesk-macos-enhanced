@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import '../widgets/privacy_mode_notice.dart';
 import '../widgets/mac_display_wait.dart';
@@ -19,10 +20,12 @@ import '../../common/widgets/remote_input.dart';
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/toolbar.dart';
+import '../../models/chat_model.dart' show VoiceCallStatus;
 import '../../models/model.dart';
 import '../../models/input_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
+import '../../utils/multi_window_manager.dart';
 import '../../common/shared_state.dart';
 import '../../utils/image.dart';
 import '../widgets/remote_toolbar.dart';
@@ -34,6 +37,8 @@ import 'macos_video_region.dart';
 
 import 'package:flutter_hbb/native/custom_cursor.dart'
     if (dart.library.html) 'package:flutter_hbb/web/custom_cursor.dart';
+
+part 'mac_window_tabs.dart';
 
 final SimpleWrapper<bool> _firstEnterImage = SimpleWrapper(false);
 
@@ -270,7 +275,9 @@ class _RemotePageState extends State<RemotePage>
     _blockableOverlayState.applyFfi(_ffi);
     // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      widget.tabController?.onSelected?.call(widget.id);
+      if (!stateGlobal.hasMacWindowBar || (mounted && _isSelectedTab)) {
+        widget.tabController?.onSelected?.call(widget.id);
+      }
     });
 
     // Register callback to cancel debounce timer when relative mouse mode is disabled
@@ -900,12 +907,17 @@ class _RemotePageState extends State<RemotePage>
       final toolbar = remoteToolbar(context);
       if (!isMacOS) return toolbar;
       return Obx(() {
-        if (!stateGlobal.fullscreen.value) return toolbar;
+        final windowed = !stateGlobal.fullscreen.value;
+        if (windowed && !stateGlobal.hasMacWindowBar) return toolbar;
         if (!_isSelectedTab || !_ffi.ffiModel.pi.isSet.value) {
           return const SizedBox.shrink();
         }
         return MacFullscreenToolbar(
           toolbar: toolbar,
+          isSelected: () => _isSelectedTab,
+          disconnect: windowed && widget.tabController != null
+              ? () => _closeMacWindowTab(widget.tabController!, widget, _ffi)
+              : null,
           blocked: _blockableOverlayState.middleBlocked.value,
           onTracking: (tracking) {
             if (!mounted || _macOSMenuTracking == tracking) return;
@@ -1042,6 +1054,10 @@ class _RemotePageState extends State<RemotePage>
     );
     return Stack(fit: StackFit.expand, children: [
       desktop,
+      if (widget.tabController != null && stateGlobal.hasMacWindowBar)
+        Obx(() => _isSelectedTab
+            ? MacWindowTabs(controller: widget.tabController!, ffi: _ffi)
+            : const SizedBox.shrink()),
       if (widget.tabController == null)
         waitLayer
       else

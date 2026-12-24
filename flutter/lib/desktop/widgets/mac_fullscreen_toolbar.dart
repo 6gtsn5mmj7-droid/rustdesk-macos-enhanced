@@ -6,12 +6,16 @@ class MacFullscreenToolbar extends StatefulWidget {
   final RemoteToolbar toolbar;
   final bool blocked;
   final ValueChanged<bool> onTracking;
+  final bool Function()? isSelected;
+  final Future<void> Function()? disconnect;
 
   const MacFullscreenToolbar({
     super.key,
     required this.toolbar,
     required this.blocked,
     required this.onTracking,
+    this.isSelected,
+    this.disconnect,
   });
 
   @override
@@ -106,8 +110,11 @@ class _MacFullscreenToolbarState extends State<MacFullscreenToolbar> {
       mounted &&
       _active == _owner &&
       !ffi.closed &&
-      stateGlobal.fullscreen.isTrue &&
+      (stateGlobal.fullscreen.isTrue || stateGlobal.hasMacWindowBar) &&
+      (widget.isSelected?.call() ?? true) &&
       !_closing &&
+      !(Get.isRegistered<FFI>() &&
+          Get.find<FFI>().dialogManager.hasModalDialogs) &&
       !ffi.dialogManager.hasDialogs &&
       ModalRoute.of(context)?.isCurrent != false &&
       !widget.blocked &&
@@ -167,6 +174,7 @@ class _MacFullscreenToolbarState extends State<MacFullscreenToolbar> {
   _MacItem _configuration() {
     final connected = ffi.chatModel.voiceCallStatus.value;
     final labels = <String, String>{
+      if (stateGlobal.hasMacWindowBar) 'more': translate('More'),
       'control': translate('Control Actions'),
       if (bind.mainGetBuildinOption(key: kOptionHideToolbarDisplaySettings) !=
           'Y')
@@ -208,6 +216,7 @@ class _MacFullscreenToolbarState extends State<MacFullscreenToolbar> {
     }
     return {
       'owner': _owner,
+      if (stateGlobal.hasMacWindowBar) 'session': ffi.sessionId.toString(),
       'title': _alias.isNotEmpty
           ? _alias
           : pi.hostname.isNotEmpty
@@ -298,7 +307,9 @@ class _MacFullscreenToolbarState extends State<MacFullscreenToolbar> {
     _request = request;
     final menu = _menu = _MacMenu();
     widget.onTracking(true);
-    final items = await _items(command, menu);
+    final items = command == 'more' && stateGlobal.hasMacWindowBar
+        ? await _more((args['overflow'] as List).cast<String>(), menu)
+        : await _items(command, menu);
     if (!_available || menu != _menu) return null;
     return items;
   }
@@ -308,9 +319,14 @@ class _MacFullscreenToolbarState extends State<MacFullscreenToolbar> {
       case 'close':
         _closing = true;
         try {
+          if (widget.disconnect != null) {
+            await widget.disconnect!();
+            return;
+          }
           if (!await showConnEndAuditDialogCloseCanceled(ffi: ffi) &&
               mounted &&
               !ffi.closed &&
+              (widget.isSelected?.call() ?? true) &&
               _active == _owner) {
             closeConnection(id: id);
           }
@@ -356,6 +372,28 @@ class _MacFullscreenToolbarState extends State<MacFullscreenToolbar> {
   void _showChat() {
     ffi.chatModel.changeCurrentKey(MessageKey(ffi.id, ChatModel.clientModeID));
     ffi.chatModel.toggleChatOverlay();
+  }
+
+  // Reuse the regular menus and the same permission checks in a narrow window.
+  Future<List<_MacItem>> _more(List<String> commands, _MacMenu m) async {
+    final labels = _configuration()['labels'] as Map<String, String>;
+    final items = <_MacItem>[];
+    for (final command in commands) {
+      final label = labels[command];
+      if (label == null || !_available || _menu != m) continue;
+      if (const ['text', 'record', 'mobile', 'waiting', 'cycle']
+          .contains(command)) {
+        items.add(m.item(label, () => _button(command, fromPicker: false)));
+      } else {
+        final entries = await _items(command, m);
+        if (entries.isNotEmpty) items.add(m.sub(label, entries));
+      }
+    }
+    items.addAll([
+      {},
+      {'windowStyle': true},
+    ]);
+    return items;
   }
 
   Future<List<_MacItem>> _items(String command, _MacMenu m) async {
@@ -593,6 +631,14 @@ class _MacFullscreenToolbarState extends State<MacFullscreenToolbar> {
     if (!_available) return [];
     final current = style.first.groupValue;
     final result = <_MacItem>[];
+    if (stateGlobal.hasMacWindowBar && !stateGlobal.fullscreen.value) {
+      result.addAll([
+        m.item(translate('Fullscreen'), () => stateGlobal.setFullscreen(true),
+            icon: 'arrow.up.left.and.arrow.down.right'),
+        {'windowStyle': true},
+        {},
+      ]);
+    }
     if (current == kRemoteViewStyleOriginal &&
         await _adjustor.isWindowCanBeAdjusted()) {
       result.addAll([

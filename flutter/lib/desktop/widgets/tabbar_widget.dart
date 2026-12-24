@@ -136,7 +136,11 @@ class DesktopTabController {
     final key = state.value.tabs[index].key;
     final currentSelected = state.value.selected;
     int toIndex = 0;
-    if (index == len - 1) {
+    if (tabType == DesktopTabType.remoteScreen && stateGlobal.hasMacWindowBar) {
+      // Removing a background connection must keep the same peer selected.
+      final kept = currentSelected - (index < currentSelected ? 1 : 0);
+      toIndex = max(0, min(len - 2, kept));
+    } else if (index == len - 1) {
       toIndex = max(0, currentSelected - 1);
     } else if (index < len - 1 && index < currentSelected) {
       toIndex = max(0, currentSelected - 1);
@@ -527,6 +531,10 @@ class _DesktopTabState extends State<DesktopTab>
       Obx(() {
         if (stateGlobal.showTabBar.isTrue &&
             !(kUseCompatibleUiMode && isHideSingleItem())) {
+          if (tabType == DesktopTabType.remoteScreen &&
+              stateGlobal.hasMacWindowBar) {
+            return SizedBox(height: stateGlobal.tabBarHeight);
+          }
           final showBottomDivider = _showTabBarBottomDivider(tabType);
           return SizedBox(
             height: _kTabBarHeight,

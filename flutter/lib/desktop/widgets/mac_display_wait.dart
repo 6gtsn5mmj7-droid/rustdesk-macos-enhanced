@@ -68,17 +68,19 @@ class MacWaitFade extends StatefulWidget {
 
 class _MacWaitFadeState extends State<MacWaitFade>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
-  late final _fade = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 130),
-    reverseDuration: const Duration(milliseconds: 600),
-  );
+  late final AnimationController _fade;
   Widget? _painted;
   bool _reduce = false;
 
   @override
   void initState() {
     super.initState();
+    // A ready tab may be deselected before it ever paints a waiting view.
+    _fade = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 130),
+      reverseDuration: const Duration(milliseconds: 600),
+    );
     WidgetsBinding.instance.addObserver(this);
   }
 

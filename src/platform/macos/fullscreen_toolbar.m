@@ -111,6 +111,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 }
 
 @interface RDSessionButton : NSButton
+@property(nonatomic,copy) NSArray *overflow;
 @property(nonatomic,copy) NSString *command;
 @property(nonatomic,strong) NSDictionary *config;
 @property(nonatomic) BOOL inside;
@@ -234,6 +235,17 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 }
 @end
 
+@class RDFullscreenToolbar;
+@interface RDWindowToolbar : NSObject <NSToolbarDelegate>
+- (instancetype)initWithHost:(RDFullscreenToolbar *)host messenger:(id)messenger;
+- (void)refresh;
+- (void)cancelMenu;
+- (BOOL)tracking;
+- (void)recoverFullscreen:(BOOL)fullscreen;
+- (NSMenuItem *)styleMenuItem;
+- (BOOL)active;
+@end
+
 // One such object is associated with each Flutter view controller, not with
 // NSApp.keyWindow. A Space switch must never retarget a pending menu response.
 @interface RDFullscreenToolbar : NSObject <NSToolbarDelegate, NSWindowDelegate>
@@ -242,6 +254,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 @property(nonatomic,strong) id<RDToolbarChannel> channel;
 @property(nonatomic,strong) id<RDToolbarChannel> pointerChannel;
 @property(nonatomic,strong) id<RDToolbarChannel> transitionChannel;
+@property(nonatomic,strong) RDWindowToolbar *windowBar;
 @property(nonatomic,strong) NSTrackingArea *pointerArea;
 @property(nonatomic) BOOL pointerOutside;
 @property(nonatomic,strong) NSDictionary *config;
@@ -274,8 +287,11 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 }
 
 - (BOOL)overSystemBar:(NSPoint)p {
-    if (!self.toolbar) return NO;
+    if (self.windowBar.tracking) return YES;
     NSWindow *w = self.window;
+    if (!self.toolbar) {
+        return self.windowBar.active && !NSPointInRect([w convertPointFromScreen:p], w.contentLayoutRect);
+    }
     NSWindow *strip = self.toolbar.items.firstObject.view.window;
     if (strip && strip != w && strip.visible && NSPointInRect(p,strip.frame)) return YES;
     // Release on the triggering row, before AppKit finishes the slide.
@@ -300,7 +316,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     // No global event monitor and no per-move messages to Flutter.
     if (self.pointerOutside) {
         if (![self overSystemBar:NSEvent.mouseLocation]) [self mouseEntered:event];
-    } else if (self.toolbar && [self overSystemBar:NSEvent.mouseLocation]) {
+    } else if ([self overSystemBar:NSEvent.mouseLocation]) {
         [self mouseExited:event];
     }
 }
@@ -308,6 +324,8 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 - (void)trackPointer {
     if (self.pointerArea) return;
     id<RDToolbarChannel> controller = (id)self.window.contentViewController;
+    self.windowBar = [[RDWindowToolbar alloc] initWithHost:self
+        messenger:[(id<RDToolbarChannel>)controller.engine binaryMessenger]];
     self.pointerChannel = [(Class<RDToolbarChannel>)NSClassFromString(@"FlutterMethodChannel")
         methodChannelWithName:@"rustdesk/macos/remote-pointer"
         binaryMessenger:[(id<RDToolbarChannel>)controller.engine binaryMessenger]];
@@ -377,6 +395,8 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     }
     // Attach before the transition. Inserting a toolbar after entering
     // fullscreen leaves its buttons outside the detached titlebar on macOS 27.
+    [self.windowBar cancelMenu];
+    [self endTracking];
     [self install];
     return proposed | NSApplicationPresentationAutoHideToolbar;
 }
@@ -384,6 +404,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 - (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
     [self.transitionChannel invokeMethod:@"fullscreen" arguments:@NO];
     [self detach];
+    [self.windowBar recoverFullscreen:NO];
     if ([self.windowDelegate respondsToSelector:_cmd]) {
         [self.windowDelegate windowDidFailToEnterFullScreen:window];
     }
@@ -391,6 +412,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 
 - (void)windowDidFailToExitFullScreen:(NSWindow *)window {
     [self.transitionChannel invokeMethod:@"fullscreen" arguments:@NO];
+    [self.windowBar recoverFullscreen:YES];
     if ([self.windowDelegate respondsToSelector:_cmd]) {
         [self.windowDelegate windowDidFailToExitFullScreen:window];
     }
@@ -616,6 +638,10 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
     menu.autoenablesItems = NO;
     for (NSDictionary *info in entries) {
+        if (info[@"windowStyle"]) {
+            if (self.windowBar.active) [menu addItem:[self.windowBar styleMenuItem]];
+            continue;
+        }
         if (!info.count) {
             if (menu.numberOfItems && !menu.itemArray.lastObject.separatorItem) {
                 [menu addItem:NSMenuItem.separatorItem];
@@ -660,18 +686,19 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 }
 
 - (void)activate:(RDSessionButton *)sender {
-    if (!self.toolbar || self.config != sender.config ||
+    if ((!self.toolbar && !self.windowBar.active) || self.config != sender.config ||
         [self.config[@"blocked"] boolValue] || !self.window.visible) return;
     NSString *key = sender.command;
     NSNumber *owner = self.config[@"owner"];
-    if (![@[@"select",@"control",@"display",@"keyboard",@"chat",@"voice"] containsObject:key]) {
+    if (![@[@"select",@"control",@"display",@"keyboard",@"chat",@"voice",@"more"] containsObject:key]) {
         BOOL picker = sender.enclosingMenuItem != nil;
         if (picker) [self.activeMenu cancelTracking];
         [self.channel invokeMethod:@"button" arguments:@{@"owner":owner,@"command":key,@"picker":@(picker)}];
         return;
     }
     [self endTracking];
-    NSDictionary *request = @{@"owner":owner,@"command":key,@"request":@(++_sequence)};
+    NSDictionary *request = @{@"owner":owner,@"command":key,@"request":@(++_sequence),
+                              @"overflow":sender.overflow ?: @[]};
     self.request = request;
     __weak RDFullscreenToolbar *weakSelf = self;
     [self.channel invokeMethod:@"menu" arguments:request result:^(id entries) {
@@ -723,6 +750,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     self.toolbar.delegate = nil;
     self.toolbar = nil;
     self.previous = nil;
+    [self.windowBar refresh];
 }
 
 - (void)install {
@@ -752,7 +780,10 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 }
 
 - (void)apply {
-    if (!self.toolbar) return;
+    if (!self.toolbar) {
+        [self.windowBar refresh];
+        return;
+    }
     self.lastWidth = NSWidth(self.window.frame);
     NSArray *ids = [self toolbarDefaultItemIdentifiers:self.toolbar];
     NSArray *current = [self.toolbar.items valueForKey:@"itemIdentifier"];
@@ -809,7 +840,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
 - (void)leaving:(NSNotification *)note { [self detach]; }
 
 - (void)resize:(NSNotification *)note {
-    if (self.toolbar && self.lastWidth != NSWidth(self.window.frame)) [self apply];
+    if (self.lastWidth != NSWidth(self.window.frame)) [self apply];
 }
 
 - (instancetype)initWithWindow:(NSWindow *)window channel:(id<RDToolbarChannel>)channel {
@@ -824,6 +855,7 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
         }];
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         [nc addObserver:self selector:@selector(entered:) name:NSWindowDidEnterFullScreenNotification object:window];
+        [nc addObserver:self selector:@selector(entered:) name:NSWindowDidExitFullScreenNotification object:window];
         [nc addObserver:self selector:@selector(leaving:) name:NSWindowWillExitFullScreenNotification object:window];
         [nc addObserver:self selector:@selector(leaving:) name:NSWindowWillCloseNotification object:window];
         [nc addObserver:self selector:@selector(resize:) name:NSWindowDidResizeNotification object:window];
@@ -831,6 +863,8 @@ static void RDDrawLayout(NSArray *screens, NSRect area, NSInteger current, BOOL 
     return self;
 }
 @end
+
+#import "window_toolbar.inc"
 
 void RDRegisterFullscreenToolbar(void) {
     void (^registerChannels)(void) = ^{
